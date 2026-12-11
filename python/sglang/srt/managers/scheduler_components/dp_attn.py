@@ -151,6 +151,7 @@ def prepare_mlp_sync_batch_raw(
     require_mlp_tp_gather: bool,
     disable_overlap_schedule: bool,
     offload_tags: set[str],
+    enable_prefill_ep_qos: bool = False,
 ):
     # Check if other DP workers have running batches
     if (
@@ -220,13 +221,22 @@ def prepare_mlp_sync_batch_raw(
         can_run_breakable_cuda_graph=can_run_breakable_cuda_graph,
     )
 
+    all_extend_in_batch = False  # No evidence of global purity if gather is skipped.
     if not skip_all_gather:
         mlp_sync_info.all_gather(device=device, group=group)
 
-        mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
-            tbo_preparer.compute_output(
-                mlp_sync_info.tp0_info[:, 4:6],
+        tbo_info = mlp_sync_info.tp0_info[:, 4:6]
+        if enable_prefill_ep_qos and dp_size > 1:
+            # compute_output already copies these columns to the host. Share that
+            # copy to classify the exact modes; is_extend_in_batch is a routing
+            # flag that is also true for mixed batches and target verify.
+            tbo_info = tbo_info.cpu()
+            modes = tbo_info[:, 1].tolist()
+            all_extend_in_batch = ForwardMode.EXTEND in modes and all(
+                mode in (ForwardMode.EXTEND, ForwardMode.IDLE) for mode in modes
             )
+        mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
+            tbo_preparer.compute_output(tbo_info)
         )
 
     # Decide whether to emit idle batch
@@ -245,6 +255,8 @@ def prepare_mlp_sync_batch_raw(
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
 
     if batch_to_gather is not None:
+        if enable_prefill_ep_qos and dp_size > 1:
+            batch_to_gather.all_extend_in_batch = all_extend_in_batch
         _update_gather_batch(
             batch_to_gather, mlp_sync_info, require_mlp_tp_gather, skip_all_gather
         )
@@ -281,6 +293,7 @@ class SchedulerDPAttnAdapter:
             require_mlp_tp_gather=require_mlp_tp_gather(self.server_args),
             disable_overlap_schedule=self.server_args.disable_overlap_schedule,
             offload_tags=self.offload_tags,
+            enable_prefill_ep_qos=self.server_args.enable_prefill_ep_qos,
         )
 
     def maybe_prepare_mlp_sync_batch(

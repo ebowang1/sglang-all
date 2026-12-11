@@ -27,6 +27,7 @@ from sglang.srt.layers.moe.utils import (
     get_deepep_output_dtype,
     is_tbo_enabled,
 )
+from sglang.srt.mem_cache.prefill_ep_qos import active_signal, run_with_completion
 from sglang.srt.utils import (
     get_bool_env_var,
     get_cuda_version,
@@ -495,14 +496,43 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         return hidden_states, topk_ids, topk_weights, previous_event
 
     def dispatch_b(self, hidden_states, topk_ids, topk_weights, previous_event):
+        # Buffer creation may synchronize the whole device. Never put it (or
+        # the hook between dispatch_a and dispatch_b) inside the pause window.
+        buffer = self._get_buffer()
+        signal = active_signal() if self.async_finish else None
+        if signal is None:
+            result = self._dispatch_core(
+                buffer, hidden_states, topk_ids, topk_weights, previous_event
+            )
+        else:
+            result = run_with_completion(
+                signal,
+                previous_event,
+                Buffer.capture,
+                self._dispatch_core,
+                buffer,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+            )
         (
             hidden_states,
             topk_ids,
             topk_weights,
             num_recv_tokens_per_expert,
+            num_tokens_per_rank,
+            num_tokens_per_rdma_rank,
+            num_tokens_per_expert,
             event,
-        ) = self._dispatch_core(hidden_states, topk_ids, topk_weights, previous_event)
-        event.current_stream_wait() if self.async_finish else ()
+        ) = result
+        get_global_expert_distribution_recorder().on_deepep_dispatch_normal(
+            num_recv_tokens_per_expert,
+            num_tokens_per_rank=num_tokens_per_rank,
+            num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
+            num_tokens_per_expert=num_tokens_per_expert,
+        )
+        if self.async_finish and signal is None:
+            event.current_stream_wait()
 
         if isinstance(hidden_states, tuple):
             hidden_states, hidden_states_scale = hidden_states
@@ -519,12 +549,12 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
     def _dispatch_core(
         self,
+        buffer,
         x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         previous_event,
     ):
-        buffer = self._get_buffer()
         (
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
@@ -564,18 +594,14 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             expert_alignment=128 if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM else 1,
             config=DeepEPConfig.get_instance().normal_dispatch_config,
         )
-        get_global_expert_distribution_recorder().on_deepep_dispatch_normal(
-            num_recv_tokens_per_expert,
-            num_tokens_per_rank=num_tokens_per_rank,
-            num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
-            num_tokens_per_expert=num_tokens_per_expert,
-        )
-
         return (
             recv_x,
             recv_topk_ids,
             recv_topk_weights,
             num_recv_tokens_per_expert,
+            num_tokens_per_rank,
+            num_tokens_per_rdma_rank,
+            num_tokens_per_expert,
             event,
         )
 
@@ -595,15 +621,27 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         return output, previous_event
 
     def combine_b(self, output, previous_event):
-        hidden_states, event = self._combine_core(output, previous_event)
-        event.current_stream_wait() if self.async_finish else ()
+        buffer = self._get_buffer()
+        _deepep_precompile_tp_barrier()
+        signal = active_signal() if self.async_finish else None
+        if signal is None:
+            hidden_states, event = self._combine_core(buffer, output, previous_event)
+            if self.async_finish:
+                event.current_stream_wait()
+        else:
+            hidden_states, _ = run_with_completion(
+                signal,
+                previous_event,
+                Buffer.capture,
+                self._combine_core,
+                buffer,
+                output,
+            )
         self.handle = None
         self.src2dst = None
         return hidden_states
 
-    def _combine_core(self, x: torch.Tensor, previous_event):
-        buffer = self._get_buffer()
-        _deepep_precompile_tp_barrier()
+    def _combine_core(self, buffer, x: torch.Tensor, previous_event):
         combined_x, _, event = buffer.combine(
             x,
             self.handle,

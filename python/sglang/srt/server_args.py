@@ -697,6 +697,7 @@ class ServerArgs:
 
     # Hierarchical cache
     enable_hierarchical_cache: bool = False
+    enable_prefill_ep_qos: bool = False
     hicache_ratio: float = 2.0
     hicache_size: int = 0
     hicache_write_policy: str = "write_through"
@@ -1081,6 +1082,10 @@ class ServerArgs:
 
         # Handle any other necessary validations.
         self._handle_other_validations()
+        if self.enable_prefill_ep_qos:
+            from sglang.srt.mem_cache.prefill_ep_qos import validate_config
+
+            validate_config(self)
 
     def _maybe_download_model_for_runai(self):
         if is_runai_obj_uri(self.model_path):
@@ -6518,6 +6523,13 @@ class ServerArgs:
             "--enable-hierarchical-cache",
             action="store_true",
             help="Enable hierarchical cache",
+        )
+        parser.add_argument(
+            "--enable-prefill-ep-qos",
+            action="store_true",
+            help="Pause HiCache MLA/DSA H2D and D2H copies during eager Prefill "
+            "DeepEP normal Dispatch/Combine. Requires kernel I/O, layer_first or "
+            "page_first, and --cuda-graph-backend-prefill disabled. Does not rate-limit PD.",
         )
         parser.add_argument(
             "--hicache-ratio",

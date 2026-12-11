@@ -138,6 +138,7 @@ from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_ep_qos import initialize_signal, prefill_forward_scope
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
@@ -176,6 +177,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     enable_tc_piecewise_cuda_graph,
     set_tc_piecewise_forward_context,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_loader.loader import DefaultModelLoader, get_model_loader
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -561,6 +563,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Get available memory before model loading.
         # Stored for later use by alloc_memory_pool().
         self.pre_model_load_memory = self.init_torch_distributed()
+        if server_args.enable_prefill_ep_qos and not self.is_draft_worker:
+            # init_torch_distributed has selected this worker's CUDA device.
+            initialize_signal(self.device, self.gpu_id)
 
         # Initialize MooncakeTransferEngine
         self.init_shared_mooncake_transfer_engine()
@@ -3276,6 +3281,35 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     return _do_forward()
             return _do_forward()
 
+    def _prefill_ep_qos_scope(self, forward_batch: ForwardBatch):
+        if (
+            not self.server_args.enable_prefill_ep_qos
+            or self.is_draft_worker
+            or self.server_args.enable_two_batch_overlap
+            # DeepGEMM precompile inserts a TP barrier inside dispatch.
+            or envs.SGLANG_IN_DEEPGEMM_PRECOMPILE_STAGE.get()
+        ):
+            return contextlib.nullcontext()
+
+        # MLP synchronization may have rewritten a local DECODE/IDLE/VERIFY
+        # into EXTEND for padding. Only an idle participant in a proven pure
+        # prefill collective may inherit the prefill window.
+        mode = forward_batch._original_forward_mode or forward_batch.forward_mode
+        if self.dp_size > 1:
+            pure_prefill = forward_batch.all_extend_in_batch and mode in (
+                ForwardMode.EXTEND,
+                ForwardMode.IDLE,
+            )
+        else:
+            pure_prefill = mode == ForwardMode.EXTEND
+        if (
+            not pure_prefill
+            or get_is_capture_mode()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return contextlib.nullcontext()
+        return prefill_forward_scope(forward_batch.input_ids.device)
+
     def forward_extend(
         self,
         forward_batch: ForwardBatch,
@@ -3337,7 +3371,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             if self.device_timer
             else contextlib.nullcontext()
         )
-        with ctx:
+        with ctx, self._prefill_ep_qos_scope(forward_batch):
             if _is_hip and self.prefill_cuda_graph_runner is not None:
                 # AMD/HIP: when PCG is enabled but the batch exceeds max captured
                 # size, run eagerly under enable_tc_piecewise_cuda_graph() and
@@ -3396,7 +3430,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             if self.device_timer
             else contextlib.nullcontext()
         )
-        with ctx:
+        with ctx, self._prefill_ep_qos_scope(forward_batch):
             return self.model.forward(
                 forward_batch.input_ids,
                 forward_batch.positions,

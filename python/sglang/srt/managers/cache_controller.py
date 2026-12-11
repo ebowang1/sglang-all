@@ -304,6 +304,15 @@ class HiCacheController:
         self.storage_stop_event = threading.Event()
 
         self.device = self.mem_pool_device.device
+        from sglang.srt.mem_cache.prefill_ep_qos import registered_signal
+
+        self._prefill_ep_qos_signal = registered_signal(self.device)
+        if self._prefill_ep_qos_signal is not None:
+            from sglang.srt.mem_cache.memory_pool_host import bind_prefill_ep_qos
+
+            bind_prefill_ep_qos(
+                mem_pool_host, mem_pool_device, io_backend, self._prefill_ep_qos_signal
+            )
         self.layer_num = self.mem_pool_device.layer_num
         self.layer_done_counter = LayerDoneCounter(self.layer_num)
         self.mem_pool_device.register_layer_transfer_counter(self.layer_done_counter)
@@ -859,6 +868,8 @@ class HiCacheController:
 
     def set_draft_kv_pool(self, draft_device_pool, draft_host_pool) -> None:
         """Register draft KV pools so L2/L3 ops piggyback draft transfers."""
+        if self._prefill_ep_qos_signal is not None:
+            raise ValueError("Prefill EP QoS does not cover HiCache draft KV transfers")
         self.has_draft = True
         self.mem_pool_device_draft = draft_device_pool
         self.mem_pool_host_draft = draft_host_pool

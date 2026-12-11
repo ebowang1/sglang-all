@@ -236,6 +236,14 @@ def build_kv_cache(
         )
     )
 
+    if server_args.enable_prefill_ep_qos:
+        controller = getattr(tree_cache, "cache_controller", None)
+        if getattr(controller, "_prefill_ep_qos_signal", None) is None:
+            raise RuntimeError(
+                f"--enable-prefill-ep-qos: {type(tree_cache).__name__} did not bind "
+                "the rank's signal to its HiCache load and offload paths"
+            )
+
     embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     init_mm_embedding_cache(embedding_cache_size * 1024 * 1024)
 

@@ -1,61 +1,97 @@
 #!/usr/bin/env bash
-# 启动 GLM-5.1 双机单实例（每台各执行一次）。
-# 用法：
-#   head  (29.209.104.16):  bash start_server.sh 0
-#   worker(29.209.114.88):  bash start_server.sh 1
-# 说明：node-rank 由第 1 个参数给出；其余参数两台一致。
-
+# GLM-5 双机共置：bash start_server.sh <node_rank>，不会终止其他服务。
+# 配对实验（前台运行）：HEAD_ADDR=29.209.115.238 bash start_server.sh <node_rank> default|uniq
+# PRINT_ONLY=1 只检查计算参数，不启动服务或探测 GPU。
 set -euo pipefail
 
-NODE_RANK="${1:?用法: bash start_server.sh <node_rank 0|1>}"
+fail() { printf '[start] %s\n' "$*" >&2; exit 2; }
+NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|uniq]}"
+[[ $# -le 2 && "$NODE_RANK" =~ ^[01]$ ]] || fail 'expected node-rank 0 or 1 and optional experiment arm'
+arm="${2:-}"
+case "$arm" in ''|default|uniq) ;; *) fail 'arm must be default or uniq';; esac
+[[ -z "$arm" || -n "${HEAD_ADDR:-}" ]] || fail 'set HEAD_ADDR explicitly and identically on both pilot nodes'
 HEAD_ADDR="${HEAD_ADDR:-29.209.104.16}"
 MODEL="${MODEL:-/data/models/GLM-5-FP8}"
-LOG="${LOG:-/tmp/glm5.log}"
+PORT="${PORT:-30000}"; DIST_PORT="${DIST_PORT:-5000}"
+MEM_FRACTION="${MEM_FRACTION:-0.60}"; HICACHE_RATIO="${HICACHE_RATIO:-2}"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 
-# --- 可调容量参数（环境变量覆盖，不传用默认）---
-# L1（GPU KV pool）：调大 MEM_FRACTION 扩大单卡可放的 token 数（55040 是 0.60 时的值）。
-#   例：MEM_FRACTION=0.75 bash start_server.sh 0
-# L2（host DRAM 池）：HICACHE_RATIO 是 L1 的倍数，调大更不易把命中前缀挤出 host。
-#   例：HICACHE_RATIO=3 bash start_server.sh 0
-# 两者可同时给：MEM_FRACTION=0.75 HICACHE_RATIO=3 bash start_server.sh 0
-MEM_FRACTION="${MEM_FRACTION:-0.60}"
-HICACHE_RATIO="${HICACHE_RATIO:-2}"
+server_args=(
+    --model-path "$MODEL" --trust-remote-code
+    --tp 16 --dp 4 --enable-dp-attention --ep-size 16 --moe-a2a-backend deepep
+    --attention-backend dsa --nnodes 2 --node-rank "$NODE_RANK"
+    --dist-init-addr "$HEAD_ADDR:$DIST_PORT"
+    --enable-hierarchical-cache --hicache-ratio "$HICACHE_RATIO" --hicache-io-backend kernel
+    --page-size 64 --mem-fraction-static "$MEM_FRACTION" --chunked-prefill-size 16384
+    --enable-metrics --enable-cache-report --enable-request-time-stats-logging
+    --max-running-requests 128 --host 0.0.0.0 --port "$PORT"
+)
+if [[ -n "$arm" ]]; then
+    server_args+=(--deepep-mode auto --cuda-graph-backend-prefill disabled
+                  --hicache-mem-layout layer_first --hicache-write-policy write_through)
+    if [[ "$arm" == uniq ]]; then server_args+=(--enable-prefill-ep-qos); fi
+fi
+if [[ ${PRINT_ONLY:-0} == 1 ]]; then
+    # Safe offline inspection: does not load CUDA, start processes, or create logs.
+    printf '%q ' python -m sglang.launch_server "${server_args[@]}"; printf '\n'; exit 0
+fi
 
-# --- 清代理 + 进 venv ---
 unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY all_proxy ALL_PROXY || true
-cd /vllm-workspace && source .sglang_venv/bin/activate
-
-# --- NVSHMEM / DeepEP 环境（§1.5，跨机 EP 必需）---
+cd /vllm-workspace
+source .sglang_venv/bin/activate
 export LD_PRELOAD=/usr/local/nvshmem/lib/libnvshmem_host.so.3
 export NVSHMEM_ENABLE_NIC_PE_MAPPING=0
 export NVSHMEM_HCA_LIST=mlx5_bond_1:1,mlx5_bond_2:1,mlx5_bond_3:1,mlx5_bond_4:1,mlx5_bond_5:1,mlx5_bond_6:1,mlx5_bond_7:1,mlx5_bond_8:1
 unset NVSHMEM_HCA_PE_MAPPING || true
 export NVSHMEM_IB_GID_INDEX=3
 
-# --- 若已在跑，先清理 ---
-pkill -9 -f "sglang.launch_server" 2>/dev/null || true
-sleep 2
+if [[ -n "$arm" ]]; then
+    # Fail closed. This check does not replace a reservation on both hosts.
+    gpu_inventory=$(nvidia-smi --query-gpu=name --format=csv,noheader) || fail 'GPU inventory unavailable'
+    mapfile -t gpu_names <<< "$gpu_inventory"
+    [[ ${#gpu_names[@]} == 8 ]] || fail 'expected eight visible H20 GPUs on this host'
+    for name in "${gpu_names[@]}"; do [[ $name == *H20* ]] || fail 'unexpected GPU model'; done
+    apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits) || fail 'GPU occupancy unavailable'
+    [[ -z "${apps//[[:space:]]/}" ]] || fail 'GPU compute clients present; no processes were stopped'
+    [[ -r "$MODEL/config.json" ]] || fail "missing $MODEL/config.json"
+    export PYTHONPATH="$repo/python${PYTHONPATH:+:$PYTHONPATH}"
+    build=$(python - "$repo/python/sglang" <<'PY'
+import hashlib
+import importlib.util
+import sys
+from pathlib import Path
 
-echo "[start] node_rank=${NODE_RANK} head=${HEAD_ADDR} model=${MODEL} -> ${LOG}"
-echo "[start] L1 mem-fraction-static=${MEM_FRACTION}  L2 hicache-ratio=${HICACHE_RATIO}"
-nohup python -m sglang.launch_server \
-    --model-path "${MODEL}" \
-    --trust-remote-code \
-    --tp 16 --dp 4 --enable-dp-attention \
-    --ep-size 16 --moe-a2a-backend deepep \
-    --attention-backend dsa \
-    --nnodes 2 --node-rank "${NODE_RANK}" --dist-init-addr "${HEAD_ADDR}:5000" \
-    --enable-hierarchical-cache \
-    --hicache-ratio "${HICACHE_RATIO}" \
-    --hicache-io-backend kernel \
-    --page-size 64 \
-    --mem-fraction-static "${MEM_FRACTION}" \
-    --chunked-prefill-size 16384 \
-    --enable-metrics \
-    --enable-cache-report \
-    --enable-request-time-stats-logging \
-    --max-running-requests 128 \
-    --host 0.0.0.0 --port 30000 \
-    > "${LOG}" 2>&1 &
+root = Path(sys.argv[1]).resolve()
+spec = importlib.util.find_spec('sglang')
+if not spec or not spec.origin or Path(spec.origin).resolve().parent != root:
+    raise SystemExit('wrong sglang import path')
+for name in ('srt/mem_cache/prefill_ep_qos.py', 'jit_kernel/hicache_qos.py', 'jit_kernel/csrc/hicache_qos.cuh'):
+    if not (root / name).is_file():
+        raise SystemExit(f'missing pilot source: {name}')
+exts = {'.py', '.h', '.hpp', '.c', '.cc', '.cpp', '.cuh', '.cu', '.inl'}
+h = hashlib.sha256()
+for p in sorted(root.rglob('*')):
+    if p.is_file() and p.suffix in exts:
+        h.update(p.relative_to(root).as_posix().encode() + b'\0')
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+print(h.hexdigest())
+PY
+    )
+    server_args+=(--extra-metric-labels "{\"qos_build\":\"$build\"}")
+    printf '[start] arm=%s rank=%s source=%s source_fingerprint=%s\n' "$arm" "$NODE_RANK" "$repo" "$build"
+    LOG="${LOG:-/tmp/glm5-${arm}-rank${NODE_RANK}-$(date +%Y%m%d-%H%M%S)-$$.log}"
+    set -o noclobber
+else
+    LOG="${LOG:-/tmp/glm5.log}"
+fi
 
-echo "[start] launched, pid=$!  tail -f ${LOG}"
+listeners=$(ss -H -ltn "( sport = :$PORT or sport = :$DIST_PORT )") || fail 'cannot check local listener ports'
+[[ -z "$listeners" ]] || fail "port $PORT or $DIST_PORT in use; leaving existing services alone"
+printf '[start] node_rank=%s head=%s mem_fraction=%s hicache_ratio=%s log=%s\n' "$NODE_RANK" "$HEAD_ADDR" "$MEM_FRACTION" "$HICACHE_RATIO" "$LOG"
+if [[ -n "$arm" ]]; then
+    # Foreground pilot: lifecycle belongs to this terminal, not every SGLang worker.
+    exec python -m sglang.launch_server "${server_args[@]}" > "$LOG" 2>&1
+else
+    nohup python -m sglang.launch_server "${server_args[@]}" > "$LOG" 2>&1 &
+    printf '[start] launched pid=%s; log=%s\n' "$!" "$LOG"
+fi

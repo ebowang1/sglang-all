@@ -3589,6 +3589,21 @@ class Scheduler(
             "graph": round(self.tp_worker.model_runner.graph_mem_usage, 2),
         }
         ret["effective_max_running_requests_per_dp"] = self.max_running_requests
+        controller = getattr(self.tree_cache, "cache_controller", None)
+        if controller is not None and (self.server_args.extra_metric_labels or {}).get(
+            "qos_build"
+        ):
+            # Read-only observation on the replying DP participant. Never force a
+            # CUDA sync or advance the controller's ACK queues from a status query.
+            ret["hicache_l2"] = {
+                "dp_rank": self.ps.attn_dp_rank,
+                "host_token_capacity": int(controller.mem_pool_host.size),
+                "write_drained": (
+                    not controller.write_queue
+                    and not controller.ack_write_queue
+                    and controller.write_stream.query()
+                ),
+            }
 
         if (
             not self.spec_algorithm.is_none()

@@ -1165,8 +1165,100 @@ def get_mha_host_pool_cls(device_pool: MHATokenToKVPool) -> type:
     return MHATokenToKVPoolHost
 
 
+class _PrefillEpQosCopy:
+    """Controller-owned copy plan; never constructed by standalone HiSparse pools."""
+
+    def __init__(self, host, signal):
+        self.signal = signal
+        self.device_pool = host.device_pool
+        if type(host) is MLATokenToKVPoolHost:
+            buffer = host.kv_buffer
+            self.device_layers = self.device_pool.kv_buffer
+            self.device_ptrs = self.device_pool.data_ptrs
+            self.item_bytes = host.token_stride_size
+            self.vectorized = host.can_use_jit
+        else:  # DSAIndexerPoolHost, validated by bind_prefill_ep_qos
+            buffer = host.index_k_with_scale_buffer
+            self.device_layers = self.device_pool.index_k_with_scale_buffer
+            self.device_ptrs = host.index_k_device_ptrs
+            self.item_bytes = host.indexer_page_stride_size
+            self.vectorized = False
+
+        if host.layout not in ("layer_first", "page_first"):
+            raise ValueError(
+                f"Prefill EP QoS does not cover HiCache layout {host.layout!r}"
+            )
+        if buffer.device.type != "cpu" or not buffer.is_pinned():
+            raise ValueError("Prefill EP QoS requires pinned HiCache host storage")
+        if self.item_bytes <= 0 or self.item_bytes % 8:
+            raise ValueError(
+                f"Prefill EP QoS requires 8-byte aligned items, got {self.item_bytes} bytes"
+            )
+        if (
+            not self.device_ptrs.is_cuda
+            or self.device_ptrs.dtype != torch.uint64
+            or self.device_ptrs.shape != (host.layer_num,)
+            or not self.device_ptrs.is_contiguous()
+        ):
+            raise ValueError("Prefill EP QoS requires a CUDA uint64 layer pointer table")
+        if any(
+            layer.device != self.device_ptrs.device
+            or not layer.is_contiguous()
+            or layer.stride(0) * layer.element_size() != self.item_bytes
+            for layer in self.device_layers
+        ):
+            raise ValueError("Prefill EP QoS requires matching dense HiCache device rows")
+
+        # Always address layer L at its own base. In particular, legacy non-JIT
+        # page_first MLA data_refs index the *token* dimension, not the layer.
+        self.host_layers = buffer.unbind(0 if host.layout == "layer_first" else 1)
+        self.host_stride_bytes = self.host_layers[0].stride(0) * buffer.element_size()
+        # cudaHostRegister can give the device a different alias of the CPU VA.
+        mapped_base = signal.mapped_host_address(buffer)
+        host_base = buffer.data_ptr()
+        self.host_ptrs = torch.tensor(
+            [mapped_base + (layer.data_ptr() - host_base) for layer in self.host_layers],
+            dtype=torch.uint64,
+            device=self.device_ptrs.device,
+        )
+        signal.prepare_copy(item_bytes=self.item_bytes, vectorized=self.vectorized)
+
+    def _check_route(self, device_pool, io_backend):
+        if device_pool is not self.device_pool or io_backend != "kernel":
+            raise ValueError("Cannot reroute a QoS-bound HiCache host pool")
+
+    def load_layer(
+        self, device_pool, host_indices, device_indices, layer_id, io_backend
+    ):
+        self._check_route(device_pool, io_backend)
+        self.signal.load_layer(
+            src=self.host_layers[layer_id],
+            dst=self.device_layers[layer_id],
+            src_indices=host_indices,
+            dst_indices=device_indices,
+            item_bytes=self.item_bytes,
+            src_stride_bytes=self.host_stride_bytes,
+            dst_stride_bytes=self.item_bytes,
+            vectorized=self.vectorized,
+        )
+
+    def offload_all(self, device_pool, host_indices, device_indices, io_backend):
+        self._check_route(device_pool, io_backend)
+        self.signal.offload_all(
+            src_ptrs=self.device_ptrs,
+            dst_ptrs=self.host_ptrs,
+            src_indices=device_indices,
+            dst_indices=host_indices,
+            item_bytes=self.item_bytes,
+            src_stride_bytes=self.item_bytes,
+            dst_stride_bytes=self.host_stride_bytes,
+            vectorized=self.vectorized,
+        )
+
+
 class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     device_pool: MLATokenToKVPool
+    _prefill_ep_qos: Optional[_PrefillEpQosCopy] = None
 
     def __init__(
         self,
@@ -1305,6 +1397,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     def load_to_device_per_layer(
         self, device_pool, host_indices, device_indices, layer_id, io_backend
     ):
+        if self._prefill_ep_qos is not None:
+            return self._prefill_ep_qos.load_layer(
+                device_pool, host_indices, device_indices, layer_id, io_backend
+            )
         if io_backend == "kernel":
             if self.layout == "layer_first":
                 if self.can_use_jit:
@@ -1388,6 +1484,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
+        if self._prefill_ep_qos is not None:
+            return self._prefill_ep_qos.offload_all(
+                device_pool, host_indices, device_indices, io_backend
+            )
         if io_backend == "kernel":
             if self.layout == "layer_first":
                 if self.can_use_jit:
@@ -2990,6 +3090,7 @@ class DSAIndexerPoolHost(HostKVCache):
     """Host-side DSA index buffers only. Slot layout matches the anchor MLA host pool."""
 
     device_pool: DSATokenToKVPool
+    _prefill_ep_qos: Optional[_PrefillEpQosCopy] = None
 
     def __init__(
         self,
@@ -3120,6 +3221,10 @@ class DSAIndexerPoolHost(HostKVCache):
         host_page_indices, device_page_indices = self._get_indexer_page_indices(
             host_indices, device_indices
         )
+        if self._prefill_ep_qos is not None:
+            return self._prefill_ep_qos.load_layer(
+                device_pool, host_page_indices, device_page_indices, layer_id, io_backend
+            )
         use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
         if use_kernel:
             if self.layout == "layer_first":
@@ -3171,6 +3276,10 @@ class DSAIndexerPoolHost(HostKVCache):
         host_page_indices, device_page_indices = self._get_indexer_page_indices(
             host_indices, device_indices
         )
+        if self._prefill_ep_qos is not None:
+            return self._prefill_ep_qos.offload_all(
+                device_pool, host_page_indices, device_page_indices, io_backend
+            )
         use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
         if use_kernel:
             if self.layout == "layer_first":
@@ -3273,3 +3382,57 @@ class DSAIndexerPoolHost(HostKVCache):
             page_index = int(indices[i]) // self.page_size
             ptr_list.append(base_ptr + page_index * page_stride_bytes)
         return ptr_list, [page_stride_bytes] * len(ptr_list)
+
+
+def bind_prefill_ep_qos(host_pool, device_pool, io_backend, signal) -> None:
+    """Bind all actual HiCache transfer endpoints or reject the whole stack."""
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+
+    # Exact types are intentional: e.g. MLA FP4 owns additional scale buffers,
+    # and HiSparseDSATokenToKVPool uses a separate device-slot mapping.
+    if io_backend != "kernel" or type(device_pool) not in (
+        MLATokenToKVPool,
+        DSATokenToKVPool,
+    ):
+        raise ValueError(
+            "Prefill EP QoS requires kernel HiCache on an MLA or DSA device pool, "
+            f"got backend={io_backend!r}, pool={type(device_pool).__name__}"
+        )
+    expected: dict[PoolName, type[HostKVCache]] = {PoolName.KV: MLATokenToKVPoolHost}
+    if type(device_pool) is DSATokenToKVPool:
+        expected[PoolName.INDEXER] = DSAIndexerPoolHost
+
+    if type(host_pool) is HostPoolGroup:
+        pools = {entry.name: entry.host_pool for entry in host_pool.entries}
+        if (
+            len(pools) != len(host_pool.entries)
+            or host_pool.anchor_entry.name != PoolName.KV
+            or any(entry.device_pool is not device_pool for entry in host_pool.entries)
+        ):
+            raise ValueError("Prefill EP QoS requires a single shared KV device pool")
+    else:
+        pools = {PoolName.KV: host_pool}
+    if {name: type(pool) for name, pool in pools.items()} != expected:
+        actual = {name: type(pool).__name__ for name, pool in pools.items()}
+        raise ValueError(
+            f"Prefill EP QoS does not cover this HiCache pool stack: {actual}"
+        )
+
+    # Stage all per-layer views / pointer tables before publishing any plan;
+    # a bad indexer must not leave a controlled anchor with an uncovered sidecar.
+    plans = []
+    for pool in pools.values():
+        if pool.device_pool is not device_pool or pool._prefill_ep_qos is not None:
+            raise ValueError("Cannot rebind a different or already bound HiCache pool")
+        plans.append((pool, _PrefillEpQosCopy(pool, signal)))
+    for pool, plan in plans:
+        pool._prefill_ep_qos = plan
+        logger.info(
+            "Prefill EP QoS: device=%s pool=%s layout=%s backend=%s "
+            "vectorized_jit=%s H2D=controlled D2H=controlled",
+            plan.device_ptrs.device,
+            type(pool).__name__,
+            pool.layout,
+            io_backend,
+            plan.vectorized,
+        )

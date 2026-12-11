@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""GLM-5 受控配对试跑（stdlib；缺省仅 dry-run）。不启动/修改服务，不采集 profile。
+
+每个进程只做一个四请求测量波次。先 default，再在同一构建、同配置的新实例上
+以 --paired-default 引用成功的 default JSON 跑 uniq。--round 是隔离重复试验的编号，
+不是请求数。两臂使用相同 seed/round。务必为此实验独占服务；不调用 flush_cache。
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import hashlib
+import json
+import math
+import re
+import sys
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+
+RANKS = range(4)
+PAGE = 64
+SCHEMA = "prefill-ep-qos-pilot/v1"
+BASE_MODEL = "/data/models/GLM-5-FP8"
+PHASE = {"prefix": 0, "guard": 1, "new": 2, "evict": 3}
+SAMPLING = {"temperature": 0, "max_new_tokens": 1, "ignore_eos": True}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def encoded(obj):
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+
+
+def digest(obj):
+    return hashlib.sha256(encoded(obj)).hexdigest()
+
+
+def positive_int(v):
+    return type(v) is int and v > 0
+
+
+def segment(a, rank, role, n, index=0):
+    # Injective namespace within the first page (including across --seed/--round).
+    # Prep and measurement diverge at the *first* suffix ID, not just a later page.
+    tag = [4 * rank + PHASE[role]]
+    for num, digits in ((a.seed, 11), (a.round, 6), (index, 6)):
+        tag.extend((num >> (6 * i)) & 63 for i in range(digits))
+    stream = hashlib.shake_256(encoded([SCHEMA, a.input_len, tag])).digest(n - len(tag))
+    return [a.token_base + x for x in tag] + [a.token_base + (b & 63) for b in stream]
+
+
+def workload(a):
+    p = a.input_len * 19 // 20
+    u = a.input_len - p
+    waves = [[] for _ in range(a.evict_count + 2)]
+    for r in RANKS:
+        prefix = segment(a, r, "prefix", p)
+        waves[0].append(("fill", r, prefix + segment(a, r, "guard", PAGE)))
+        for i in range(a.evict_count):
+            waves[i + 1].append((f"evict_{i}", r, segment(a, r, "evict", a.evict_len, i)))
+        waves[-1].append(("measure", r, prefix + segment(a, r, "new", u)))
+    manifest = [{"phase": phase, "routed_dp_rank": r, "input_len": len(ids),
+                 "input_sha256": digest(ids)} for wave in waves for phase, r, ids in wave]
+    spec = {"schema": SCHEMA, "seed": a.seed, "round": a.round, "input_len": a.input_len,
+            "P": p, "G": PAGE, "U": u, "evict_count_per_rank": a.evict_count,
+            "evict_len": a.evict_len, "token_base": a.token_base, "token_pool_size": 64,
+            "ranks": list(RANKS), "sampling_params": SAMPLING, "requests": manifest}
+    return waves, spec
+
+
+def open_http(a, path, data=None, timeout=None):
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = Request(a.base_url.rstrip("/") + path, data=data, headers=headers)
+    return urlopen(req, timeout=min(a.timeout, timeout) if timeout else a.timeout)
+
+
+def get_json(a, path, obj=None, timeout=None):
+    with open_http(a, path, None if obj is None else encoded(obj), timeout) as response:
+        return json.load(response)
+
+
+def server_info(a, timeout=None):
+    try:
+        return get_json(a, "/server_info", timeout=timeout)
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+    return get_json(a, "/get_server_info", timeout=timeout)
+
+
+FIXED = {"dp_size": 4, "tp_size": 16, "ep_size": 16, "nnodes": 2, "pp_size": 1,
+         "device": "cuda", "enable_dp_attention": True, "moe_a2a_backend": "deepep",
+         "attention_backend": "dsa", "enable_torch_compile": False, "enable_mixed_chunk": False,
+         "enable_single_batch_overlap": False, "enable_two_batch_overlap": False,
+         "enable_pdmux": False, "disaggregation_mode": "null", "speculative_algorithm": None,
+         "enable_hierarchical_cache": True, "disable_radix_cache": False, "page_size": PAGE,
+         "enable_cache_report": True, "hicache_write_policy": "write_through",
+         "hicache_io_backend": "kernel", "hicache_storage_backend": None,
+         # ServerArgs divides the launcher's 16384-token chunk by DP size.
+         "radix_eviction_policy": "lru", "chunked_prefill_size": 16384 // len(RANKS)}
+PAIR_KEYS = ("tokenizer_path", "revision", "weight_version", "dtype", "quantization", "kv_cache_dtype",
+             "deepep_mode", "deepep_config", "hicache_ratio", "hicache_size", "hicache_mem_layout",
+             "mem_fraction_static", "max_running_requests", "max_prefill_tokens", "schedule_policy",
+             "prefill_attention_backend", "decode_attention_backend", "cuda_graph_config")
+
+
+def settings(raw, a):
+    expected = {**FIXED, "model_path": a.model, "enable_prefill_ep_qos": a.arm == "uniq"}
+    for key, wanted in expected.items():
+        require(key in raw and type(raw[key]) is type(wanted) and raw[key] == wanted,
+                f"{key}: expected {wanted!r}, got {raw.get(key)!r} (or missing)")
+    cfg = {k: raw[k] for k in (*expected, *PAIR_KEYS)}
+    require(cfg["cuda_graph_config"]["prefill"]["backend"] == "disabled", "Prefill must be eager in both arms")
+    require(cfg["deepep_mode"] in ("normal", "auto"), "normal DeepEP Prefill required")
+    require(cfg["prefill_attention_backend"] in (None, "dsa"), "effective Prefill backend must be dsa")
+    require(cfg["hicache_mem_layout"] in ("layer_first", "page_first"), "unsupported HiCache layout")
+    build = raw["extra_metric_labels"]["qos_build"]
+    require(isinstance(build, str) and re.fullmatch(r"[0-9a-f]{64}", build), "missing/invalid qos_build SHA256")
+    cfg["qos_build"] = build
+    return cfg
+
+
+def inspect_server(raw, a):
+    cfg = settings(raw, a)
+    ranks = {}
+    for st in raw["internal_states"]:
+        require(settings(st, a) == cfg, "DP-reported settings/build differ from head")
+        l2 = st["hicache_l2"]
+        r, cap, host = l2["dp_rank"], st["memory_usage"]["token_capacity"], l2["host_token_capacity"]
+        require(type(r) is int and r in RANKS and r not in ranks, "duplicate/invalid DP state")
+        require(positive_int(cap) and positive_int(host) and type(l2["write_drained"]) is bool,
+                f"DP {r}: missing capacity/write-drain evidence")
+        ranks[r] = {"rank": r, "l1_capacity": cap, "host_capacity": host, "write_drained": l2["write_drained"]}
+    require(set(ranks) == set(RANKS), "need one live state for each DP 0..3")
+    rows = [ranks[r] for r in RANKS]
+    version = raw["version"]
+    require(isinstance(version, str) and version.strip(), "missing SGLang version")
+    cfg.update(version=version, max_req_input_len=raw["max_req_input_len"],
+               capacities=[[row["l1_capacity"], row["host_capacity"]] for row in rows])
+    return cfg, rows
+
+
+def admit(a, report):
+    cfg, rows = inspect_server(server_info(a), a)
+    report["server"] = cfg  # allowlisted, never save raw server_info (can contain secrets)
+    p = report["workload"]["P"]
+    require(positive_int(cfg["max_req_input_len"]) and max(a.input_len, a.evict_len) < cfg["max_req_input_len"],
+            "input length exceeds reported serving limit")
+    eviction = a.evict_count * a.evict_len
+    for row in rows:
+        require(eviction >= row["l1_capacity"], f"DP {row['rank']}: increase eviction volume to at least L1 capacity")
+        require(eviction + p + PAGE <= row["host_capacity"], f"DP {row['rank']}: need more L2 or less eviction")
+    model = get_json(a, "/model_info")
+    require(model["model_path"] == a.model and model["is_generation"] is True and
+            "GlmMoeDsaForCausalLM" in model["architectures"], "require a generating GLM-5 DSA server")
+    model_keys = ("model_path", "model_type", "architectures", "tokenizer_path", "weight_version")
+    report["model"] = {k: model[k] for k in model_keys}
+    ids = [[i] for i in range(a.token_base, a.token_base + 64)]
+    # Restrict the synthetic vocabulary to unique printable ASCII characters.
+    # A tokenizer that ignores skip_special_tokens may otherwise round-trip a
+    # multi-character control token and incorrectly admit it as ordinary text.
+    texts = get_json(a, "/detokenize", {"tokens": ids, "skip_special_tokens": True})["text"]
+    require(isinstance(texts, list) and len(texts) == 64 and
+            all(isinstance(t, str) and len(t) == 1 and '!' <= t <= '~' for t in texts) and
+            len(set(texts)) == 64,
+            "token pool must decode to 64 distinct printable ASCII characters; check --token-base in both arms")
+    check = get_json(a, "/tokenize", {"prompt": texts, "add_special_tokens": False})["tokens"]
+    require(check == ids, "token pool is not ordinary, exact round-trippable serving vocabulary")
+    # Pool allocation and the derived input limit are measured after launch.
+    # Record them, but do not treat a one-page allocator variation as a change
+    # of software build; capacity suitability and observed hits are checked too.
+    pair_cfg = {k: v for k, v in cfg.items() if k not in
+                ("enable_prefill_ep_qos", "capacities", "max_req_input_len")}
+    report["pair_fingerprint"] = digest([pair_cfg, report["model"], texts, report["workload_sha256"]])
+    if a.arm == "uniq":
+        with open(a.paired_default, encoding="utf-8") as f:
+            baseline = json.load(f)
+        require(baseline.get("schema") == SCHEMA and baseline.get("status") == "passed" and
+                baseline.get("arm") == "default" and baseline["server"]["enable_prefill_ep_qos"] is False,
+                "paired default must be a passed measurement from this client (not dry-run)")
+        require(report["pair_fingerprint"] == baseline["pair_fingerprint"],
+                "paired default build/version, model, settings, vocabulary or workload differ")
+        caps = baseline["server"]["capacities"]
+        require(isinstance(caps, list) and len(caps) == len(rows) and
+                all(isinstance(c, list) and len(c) == 2 and all(positive_int(x) for x in c) for c in caps),
+                "invalid default capacity snapshot")
+        # Per DP: allow one L1 page and its corresponding ratio-scaled L2 pages.
+        tolerance = (PAGE, PAGE * max(1, math.ceil(cfg["hicache_ratio"])))
+        deltas = [[now - before for now, before in zip(cur, old)]
+                  for cur, old in zip(cfg["capacities"], caps)]
+        report["capacity_delta_tokens"] = deltas
+        require(all(abs(d) <= tol for delta in deltas for d, tol in zip(delta, tolerance)),
+                "paired GPU/Host capacities differ beyond page tolerance; match capacity before comparing")
+        report["paired_default"] = str(a.paired_default)
+    return cfg
+
+
+def barrier(a, cfg, report, label):
+    # Loads establish scheduler idleness; the independent write_drained query observes
+    # each *reporting rank's* queue/stream. Neither proves the target page is still in L2.
+    entry = {"after": label, "polls": 0, "passed": False}
+    report["barriers"].append(entry)
+    start = time.monotonic()
+    end = start + a.barrier_timeout
+    for _ in range(120):
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        entry["polls"] += 1
+        loads = get_json(a, "/get_load", timeout=remaining)
+        active = {row["dp_rank"]: row["num_reqs"] for row in loads}
+        require(len(loads) == 4 and sorted(active) == list(RANKS) and
+                all(type(n) is int and n >= 0 for n in active.values()), "incomplete /get_load for DP 0..3")
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        seen, rows = inspect_server(server_info(a, timeout=remaining), a)
+        require(seen == cfg, "server identity/configuration changed during pilot")
+        entry.update(ranks=[dict(row, active_requests=active[row["rank"]]) for row in rows],
+                     elapsed_s=time.monotonic() - start)
+        if time.monotonic() <= end and not any(active.values()) and all(row["write_drained"] for row in rows):
+            entry["passed"] = True
+            return
+        time.sleep(min(0.5, max(0, end - time.monotonic())))
+    raise TimeoutError(f"{label}: D2H drain/idleness not observed on all four reporting ranks")
+
+
+def events(response, deadline):
+    data = []
+    for raw in response:
+        now = time.perf_counter()
+        require(now <= deadline, "SSE request deadline exceeded")
+        line = raw.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            data.append(line[5:].lstrip(b" "))
+        elif not line and data:
+            payload = b"\n".join(data).strip()
+            data.clear()
+            if payload:
+                yield now, payload
+
+
+def check_meta(meta, row, ids_len, expected_host):
+    counts = meta.get("cached_tokens_details")
+    total = meta.get("cached_tokens")
+    # A cold request has no details in SGLang. Never infer a missing host/device count for a hit.
+    if counts is None and type(total) is int and total == 0:
+        counts = {"device": 0, "host": 0}
+    counts = counts or {}
+    want = {"host": expected_host, "device": 0, "storage": 0, "total": expected_host}
+    cache = {"host": counts.get("host"), "device": counts.get("device"),
+             "storage": counts.get("storage", 0), "total": total}
+    row.update(cache=cache, expected_cache=want, dp_rank=meta.get("dp_rank"),
+               prompt_tokens=meta.get("prompt_tokens"), completion_tokens=meta.get("completion_tokens"),
+               finish_reason=meta.get("finish_reason"))
+    row["cache_pass"] = all(type(cache[k]) is int and cache[k] == v for k, v in want.items())
+    require(type(row["dp_rank"]) is int and row["dp_rank"] == row["routed_dp_rank"], "DP routing not verified")
+    require(row["prompt_tokens"] == ids_len and type(row["completion_tokens"]) is int and row["completion_tokens"] == 1,
+            "unexpected prompt/completion token count")
+    require((row["finish_reason"] or {}).get("type") in ("length", "stop"), f"abnormal finish: {row['finish_reason']}")
+    require(row["cache_pass"], f"cache source/length mismatch: {cache} != {want}")
+
+
+def send_one(a, spec, job, row, gate):
+    phase, rank, ids = job
+    measure = phase == "measure"
+    row.update(status="failed", ttft_ms=None, cache=None, cache_pass=None, error=None)
+    meta = {}
+    try:
+        data = encoded({"input_ids": ids, "routed_dp_rank": rank, "stream": measure, "sampling_params": SAMPLING})
+        gate.wait(timeout=a.timeout)
+        start = row["start_monotonic_s"] = time.perf_counter()
+        with open_http(a, "/generate", data) as res:
+            if measure:
+                require(res.headers.get_content_type() == "text/event-stream", "expected /generate SSE")
+                done = False
+                for ts, payload in events(res, start + a.timeout):
+                    if payload == b"[DONE]":
+                        done = True
+                        break
+                    event = json.loads(payload)
+                    require("error" not in event, f"SSE error: {str(event.get('error'))[:300]}")
+                    meta.update(event.get("meta_info") or {})
+                    count = meta.get("completion_tokens")
+                    output = event.get("output_ids") or []
+                    has_token = (type(count) is int and count > 0) or any(type(i) is int and i >= 0 for i in output)
+                    if has_token and row["ttft_ms"] is None:
+                        row["ttft_ms"] = (ts - start) * 1000
+                        row["first_token_evidence"] = {"completion_tokens": count, "output_ids": output}
+                require(done and row["ttft_ms"] is not None, "incomplete stream or no generated token")
+            else:
+                meta = json.load(res)["meta_info"]
+            row["end_monotonic_s"] = time.perf_counter()
+        check_meta(meta, row, len(ids), spec["P"] if measure else 0)
+        row["status"] = "passed"
+    except Exception as exc:
+        row["error"] = f"{type(exc).__name__}: {exc}"
+        if meta and row["cache"] is None:
+            # A truncated stream may already contain useful observations; keep them
+            # without accepting the failed request or including it in a valid rate.
+            try:
+                check_meta(meta, row, len(ids), spec["P"] if measure else 0)
+            except (ValueError, AttributeError, TypeError):
+                pass
+    finally:
+        row.setdefault("end_monotonic_s", time.perf_counter())
+
+
+def run(a, report, waves):
+    spec = report["workload"]
+    cfg = admit(a, report)
+    barrier(a, cfg, report, "preflight")
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        for wi, wave in enumerate(waves):
+            rows = report["requests"][4 * wi:4 * wi + 4]
+            gate = threading.Barrier(4)
+            futures = [workers.submit(send_one, a, spec, job, row, gate) for job, row in zip(wave, rows)]
+            for f in futures:
+                f.result()
+            if wi == len(waves) - 1:
+                ok = sum(row["status"] == "passed" for row in rows)
+                starts = [row["start_monotonic_s"] for row in rows if "start_monotonic_s" in row]
+                window = max(row["end_monotonic_s"] for row in rows) - min(starts) if starts else None
+                report["wave"] = {"attempted": 4, "passed": ok, "window_s": window,
+                                  "window_service_rate_req_s": 4 / window if ok == 4 and window else None}
+            require(all(row["status"] == "passed" for row in rows),
+                    "; ".join(f"{row['phase']}:DP{row['routed_dp_rank']} {row['error']}" for row in rows if row["error"]))
+            if wi in (0, len(waves) - 2):
+                barrier(a, cfg, report, wave[0][0])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="只输出可重放计划，无网络；缺省行为")
+    mode.add_argument("--run", action="store_true", help="在已独占的试验服务上执行")
+    parser.add_argument("--arm", choices=("default", "uniq"), help="预期服务配置；不会修改服务设置")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
+    parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960))
+    parser.add_argument("--evict-count", type=int, default=4, help="每个 DP 的驱逐请求数")
+    parser.add_argument("--evict-len", type=int, default=16384, help="每次驱逐的页对齐 token 数")
+    parser.add_argument("--token-base", type=int, default=16, help="64 个连续合成 ID；实跑验证服务端普通词表")
+    parser.add_argument("--model", default=BASE_MODEL, help="必须吻合服务实际 model_path")
+    parser.add_argument("--base-url")
+    parser.add_argument("--output", help="独占创建 JSON；不覆盖已有结果")
+    parser.add_argument("--paired-default", help="uniq 必须指定已通过的同负载 default JSON")
+    parser.add_argument("--timeout", type=int, default=600, help="单请求 socket 超时 / 流事件时限（秒）")
+    parser.add_argument("--barrier-timeout", type=int, default=60, help="每个排空屏障时限（秒）")
+    a = parser.parse_args(argv)
+    if a.run:
+        if any(x is None for x in (a.arm, a.seed, a.input_len, a.base_url, a.output)):
+            parser.error("--run requires explicit --arm --seed --input-len --base-url --output")
+        url = urlsplit(a.base_url)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.query or url.fragment:
+            parser.error("--base-url must be an HTTP(S) serving URL without credentials/query/fragment")
+        if bool(a.paired_default) != (a.arm == "uniq"):
+            parser.error("provide --paired-default only and always for --run --arm uniq")
+    a.seed = 1 if a.seed is None else a.seed
+    a.input_len = a.input_len or 20480
+    if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 < a.evict_count <= 64 and
+            64 <= a.evict_len <= 131072 and a.evict_len % PAGE == 0 and 0 <= a.token_base <= 2**30 and
+            a.timeout > 0 and a.barrier_timeout > 0):
+        parser.error("invalid seed/round, eviction dimensions, token base, or timeout")
+    try:
+        out = open(a.output, "x", encoding="utf-8") if a.output else nullcontext(sys.stdout)
+    except OSError as exc:
+        parser.exit(2, f"cannot exclusively create output: {exc}\n")
+    with out as f:
+        waves, spec = workload(a)
+        report = {"schema": SCHEMA, "arm": a.arm, "status": "dry_run", "workload": spec,
+                  "workload_sha256": digest(spec), "traffic": "synthetic input IDs, not natural language",
+                  "profile": "disabled; latency-only pilot", "failure_reason": None}
+        if a.run:
+            report.update(status="failed", requests=[dict(q, status="not_sent") for q in spec["requests"]], barriers=[])
+            try:
+                run(a, report, waves)
+                report["status"] = "passed"
+            except (Exception, KeyboardInterrupt) as exc:
+                report["failure_reason"] = f"{type(exc).__name__}: {exc}"
+        json.dump(report, f, indent=2, ensure_ascii=True, allow_nan=False)
+        f.write("\n")
+    if a.output:
+        print(f"{report['status']}: {a.output}; workload_sha256={report['workload_sha256']}", file=sys.stderr)
+    if report["failure_reason"]:
+        print(report["failure_reason"], file=sys.stderr)
+    return int(report["status"] == "failed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
