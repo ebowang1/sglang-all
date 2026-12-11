@@ -79,7 +79,10 @@ PY
     )
     server_args+=(--extra-metric-labels "{\"qos_build\":\"$build\"}")
     printf '[start] arm=%s rank=%s source=%s source_fingerprint=%s\n' "$arm" "$NODE_RANK" "$repo" "$build"
-    LOG="${LOG:-/tmp/glm5-${arm}-rank${NODE_RANK}-$(date +%Y%m%d-%H%M%S)-$$.log}"
+    # One stable file per arm and node. Keep the previous run so a failed
+    # attempt stays readable after an immediate relaunch.
+    LOG="${LOG:-/tmp/glm5-${arm}-rank${NODE_RANK}.log}"
+    [[ ! -e "$LOG" ]] || mv -f -- "$LOG" "$LOG.prev"
     set -o noclobber
 else
     LOG="${LOG:-/tmp/glm5.log}"
