@@ -37,6 +37,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _nic_h2d_args(server_args: ServerArgs) -> Optional[dict]:
+    """Single source of truth lives in hiradix_cache; imported lazily to avoid a cycle."""
+    from sglang.srt.mem_cache.hiradix_cache import _nic_h2d_args as resolve
+
+    return resolve(server_args)
+
+
 def _make_layer_mapper(
     layer_mapping: dict[int, int],
     transfer_layer_num: int,
@@ -156,6 +163,7 @@ def build_kv_only_stack(
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_num=transfer_layer_num,
         enable_storage_metrics=enable_storage_metrics,
+        nic_h2d_args=_nic_h2d_args(server_args),
     )
     return host_pool_group, cache_controller
 
@@ -238,6 +246,7 @@ def build_hybrid_swa_stack(
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_num=transfer_layer_num,
         enable_storage_metrics=enable_storage_metrics,
+        nic_h2d_args=_nic_h2d_args(server_args),
     )
     return host_pool_group, cache_controller
 
@@ -473,6 +482,7 @@ def build_deepseek_v4_hicache_stack(
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_num=transfer_layer_num,
         enable_storage_metrics=enable_storage_metrics,
+        nic_h2d_args=_nic_h2d_args(server_args),
     )
     return host_pool_group, cache_controller
 
@@ -554,6 +564,7 @@ def build_hybrid_mamba_stack(
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_num=transfer_layer_num,
         enable_storage_metrics=enable_storage_metrics,
+        nic_h2d_args=_nic_h2d_args(server_args),
     )
     return host_pool_group, cache_controller
 
@@ -624,6 +635,7 @@ def build_anchor_sidecar_stack(
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_num=transfer_layer_num,
         enable_storage_metrics=enable_storage_metrics,
+        nic_h2d_args=_nic_h2d_args(server_args),
     )
     return host_pool_group, cache_controller
 

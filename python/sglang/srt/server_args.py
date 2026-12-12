@@ -698,6 +698,12 @@ class ServerArgs:
     # Hierarchical cache
     enable_hierarchical_cache: bool = False
     enable_prefill_ep_qos: bool = False
+    # NIC-detour HiCache H2D arm (HND); mutually exclusive with prefill EP QoS.
+    hicache_nic_h2d: bool = False
+    hicache_nic_max_fetch: int = 8192
+    hicache_nic_num_qps: int = 64
+    hicache_nic_qp_depth: int = 64
+    hicache_nic_device: Optional[str] = None
     hicache_ratio: float = 2.0
     hicache_size: int = 0
     hicache_write_policy: str = "write_through"
@@ -1086,6 +1092,10 @@ class ServerArgs:
             from sglang.srt.mem_cache.prefill_ep_qos import validate_config
 
             validate_config(self)
+        if self.hicache_nic_h2d:
+            from sglang.srt.mem_cache.nic_h2d import validate_config as validate_nic
+
+            validate_nic(self)
 
     def _maybe_download_model_for_runai(self):
         if is_runai_obj_uri(self.model_path):
@@ -6530,6 +6540,39 @@ class ServerArgs:
             help="Pause HiCache MLA/DSA H2D and D2H copies during eager Prefill "
             "DeepEP normal Dispatch/Combine. Requires kernel I/O, layer_first or "
             "page_first, and --cuda-graph-backend-prefill disabled. Does not rate-limit PD.",
+        )
+        parser.add_argument(
+            "--hicache-nic-h2d",
+            action="store_true",
+            help="Route HiCache main-KV H2D loads through the HND NIC detour "
+            "(pinned Host DDR -> CX7 RDMA WRITE -> GPU HBM) instead of the SM copy "
+            "kernel. D2H stays native. Measurement arm for three-way baselines; "
+            "mutually exclusive with --enable-prefill-ep-qos.",
+        )
+        parser.add_argument(
+            "--hicache-nic-max-fetch",
+            type=int,
+            default=ServerArgs.hicache_nic_max_fetch,
+            help="Largest single NIC H2D batch, in KV rows. Caps staging memory.",
+        )
+        parser.add_argument(
+            "--hicache-nic-num-qps",
+            type=int,
+            default=ServerArgs.hicache_nic_num_qps,
+            help="Loopback RoCE queue pairs for the NIC H2D detour.",
+        )
+        parser.add_argument(
+            "--hicache-nic-qp-depth",
+            type=int,
+            default=ServerArgs.hicache_nic_qp_depth,
+            help="Send-queue depth per NIC H2D queue pair, in WQEs.",
+        )
+        parser.add_argument(
+            "--hicache-nic-device",
+            type=str,
+            default=ServerArgs.hicache_nic_device,
+            help="RDMA device for the NIC H2D detour, e.g. mlx5_bond_4. "
+            "Default: auto-select by GPU index. Verify with nvidia-smi topo -m.",
         )
         parser.add_argument(
             "--hicache-ratio",

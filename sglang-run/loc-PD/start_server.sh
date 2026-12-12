@@ -8,7 +8,7 @@ fail() { printf '[start] %s\n' "$*" >&2; exit 2; }
 NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|uniq]}"
 [[ $# -le 2 && "$NODE_RANK" =~ ^[01]$ ]] || fail 'expected node-rank 0 or 1 and optional experiment arm'
 arm="${2:-}"
-case "$arm" in ''|default|uniq) ;; *) fail 'arm must be default or uniq';; esac
+case "$arm" in ''|default|uniq|hnd) ;; *) fail 'arm must be default, uniq or hnd';; esac
 [[ -z "$arm" || -n "${HEAD_ADDR:-}" ]] || fail 'set HEAD_ADDR explicitly and identically on both pilot nodes'
 HEAD_ADDR="${HEAD_ADDR:-29.209.104.16}"
 MODEL="${MODEL:-/data/models/GLM-5-FP8}"
@@ -29,7 +29,18 @@ server_args=(
 if [[ -n "$arm" ]]; then
     server_args+=(--deepep-mode auto --cuda-graph-backend-prefill disabled
                   --hicache-mem-layout layer_first --hicache-write-policy write_through)
-    if [[ "$arm" == uniq ]]; then server_args+=(--enable-prefill-ep-qos); fi
+    case "$arm" in
+        uniq) server_args+=(--enable-prefill-ep-qos);;
+        hnd)  server_args+=(--hicache-nic-h2d
+                            --hicache-nic-num-qps "${NIC_QPS:-64}"
+                            --hicache-nic-max-fetch "${NIC_MAX_FETCH:-8192}")
+              # Per-GPU NIC selection is the default (mlx5_bond_<gpu+1>); a single
+              # explicit device would be wrong for 16 TP ranks. Set NIC_DEVICE only
+              # to force one, after checking `nvidia-smi topo -m`.
+              if [[ -n "${NIC_DEVICE:-}" ]]; then
+                  server_args+=(--hicache-nic-device "$NIC_DEVICE")
+              fi;;
+    esac
 fi
 if [[ ${PRINT_ONLY:-0} == 1 ]]; then
     # Safe offline inspection: does not load CUDA, start processes, or create logs.

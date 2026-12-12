@@ -1259,6 +1259,7 @@ class _PrefillEpQosCopy:
 class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     device_pool: MLATokenToKVPool
     _prefill_ep_qos: Optional[_PrefillEpQosCopy] = None
+    _nic_h2d = None
 
     def __init__(
         self,
@@ -1399,6 +1400,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     ):
         if self._prefill_ep_qos is not None:
             return self._prefill_ep_qos.load_layer(
+                device_pool, host_indices, device_indices, layer_id, io_backend
+            )
+        if self._nic_h2d is not None:
+            return self._nic_h2d.load_layer(
                 device_pool, host_indices, device_indices, layer_id, io_backend
             )
         if io_backend == "kernel":
@@ -3091,6 +3096,7 @@ class DSAIndexerPoolHost(HostKVCache):
 
     device_pool: DSATokenToKVPool
     _prefill_ep_qos: Optional[_PrefillEpQosCopy] = None
+    _nic_h2d = None
 
     def __init__(
         self,

@@ -69,6 +69,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _nic_h2d_args(server_args: ServerArgs) -> Optional[dict]:
+    """Translate the CLI flags once; None keeps the native SM H2D route."""
+    if not server_args.hicache_nic_h2d:
+        return None
+    return {
+        "max_fetch": server_args.hicache_nic_max_fetch,
+        "num_qps": server_args.hicache_nic_num_qps,
+        "qp_depth": server_args.hicache_nic_qp_depth,
+        "device": server_args.hicache_nic_device,
+    }
+
+
 class HiRadixCache(RadixCache):
 
     def __init__(self, params: CacheInitParams, server_args: ServerArgs):
@@ -154,6 +166,7 @@ class HiRadixCache(RadixCache):
                 model_name=server_args.served_model_name,
                 storage_backend_extra_config=extra_config,
                 enable_storage_metrics=self.enable_storage_metrics,
+                nic_h2d_args=_nic_h2d_args(server_args),
             )
         self._apply_storage_runtime_config(
             storage_backend=server_args.hicache_storage_backend,

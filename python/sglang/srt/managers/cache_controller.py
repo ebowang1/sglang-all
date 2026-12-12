@@ -264,6 +264,7 @@ class HiCacheController:
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         enable_storage_metrics: bool = False,
+        nic_h2d_args: Optional[dict] = None,
     ):
         self.tp_group = tp_group
         self.attn_cp_group = attn_cp_group
@@ -312,6 +313,20 @@ class HiCacheController:
 
             bind_prefill_ep_qos(
                 mem_pool_host, mem_pool_device, io_backend, self._prefill_ep_qos_signal
+            )
+        self._nic_h2d_plan = None
+        if nic_h2d_args is not None:
+            from sglang.srt.mem_cache.nic_h2d import bind_nic_h2d
+
+            self._nic_h2d_plan = bind_nic_h2d(
+                mem_pool_host,
+                mem_pool_device,
+                io_backend,
+                max_fetch_entries=nic_h2d_args["max_fetch"],
+                num_qps=nic_h2d_args["num_qps"],
+                qp_queue_depth=nic_h2d_args["qp_depth"],
+                device_name=nic_h2d_args["device"],
+                device_index=self.device,
             )
         self.layer_num = self.mem_pool_device.layer_num
         self.layer_done_counter = LayerDoneCounter(self.layer_num)

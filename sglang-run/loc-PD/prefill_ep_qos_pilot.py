@@ -9,6 +9,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import dataclasses
 import hashlib
 import json
 import math
@@ -111,16 +112,61 @@ PAIR_KEYS = ("tokenizer_path", "revision", "weight_version", "dtype", "quantizat
              "prefill_attention_backend", "decode_attention_backend", "cuda_graph_config")
 
 
+def canonical(value):
+    """Reduce a config value to plain JSON-compatible data before comparing.
+
+    ``/server_info`` returns ``dataclasses.asdict(server_args)`` while each DP
+    state comes from ``dict(vars(...))``; the same ``CudaGraphConfig`` therefore
+    arrives as a nested dict on one path and as a dataclass instance on the
+    other. Comparing the raw shapes fails even when the settings are identical.
+    """
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: canonical(getattr(value, f.name))
+                for f in dataclasses.fields(value)}
+    if isinstance(value, dict):
+        return {str(k): canonical(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [canonical(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        return canonical(to_dict())
+    return repr(value)
+
+
 def settings(raw, a):
-    expected = {**FIXED, "model_path": a.model, "enable_prefill_ep_qos": a.arm == "uniq"}
+    # `hnd` and `uniq` are alternative measurement arms; both must show the other
+    # mechanism off, so a partially configured server can never be reported as clean.
+    expected = {
+        **FIXED,
+        "model_path": a.model,
+        "enable_prefill_ep_qos": a.arm == "uniq",
+        "hicache_nic_h2d": a.arm == "hnd",
+    }
     for key, wanted in expected.items():
         require(key in raw and type(raw[key]) is type(wanted) and raw[key] == wanted,
                 f"{key}: expected {wanted!r}, got {raw.get(key)!r} (or missing)")
-    cfg = {k: raw[k] for k in (*expected, *PAIR_KEYS)}
+    cfg = {k: canonical(raw[k]) for k in (*expected, *PAIR_KEYS)}
     require(cfg["cuda_graph_config"]["prefill"]["backend"] == "disabled", "Prefill must be eager in both arms")
     require(cfg["deepep_mode"] in ("normal", "auto"), "normal DeepEP Prefill required")
     require(cfg["prefill_attention_backend"] in (None, "dsa"), "effective Prefill backend must be dsa")
     require(cfg["hicache_mem_layout"] in ("layer_first", "page_first"), "unsupported HiCache layout")
+    if a.arm == "hnd":
+        # The NIC arm is only meaningful with a usable engine; its knobs are part
+        # of the arm identity, so they travel into the report.
+        nic_keys = ("hicache_nic_max_fetch", "hicache_nic_num_qps", "hicache_nic_qp_depth")
+        require(all(k in raw for k in nic_keys), "NIC H2D knobs are missing from server_info")
+        knobs = {k: raw[k] for k in nic_keys}
+        require(all(positive_int(v) for v in knobs.values()),
+                "NIC H2D knobs must be positive on the hnd arm")
+        cfg.update(knobs)
+        cfg["hicache_nic"] = {
+            "max_fetch": knobs["hicache_nic_max_fetch"],
+            "num_qps": knobs["hicache_nic_num_qps"],
+            "qp_depth": knobs["hicache_nic_qp_depth"],
+            "device": raw.get("hicache_nic_device"),
+        }
     build = raw["extra_metric_labels"]["qos_build"]
     require(isinstance(build, str) and re.fullmatch(r"[0-9a-f]{64}", build), "missing/invalid qos_build SHA256")
     cfg["qos_build"] = build
@@ -176,14 +222,19 @@ def admit(a, report):
     # Pool allocation and the derived input limit are measured after launch.
     # Record them, but do not treat a one-page allocator variation as a change
     # of software build; capacity suitability and observed hits are checked too.
-    pair_cfg = {k: v for k, v in cfg.items() if k not in
-                ("enable_prefill_ep_qos", "capacities", "max_req_input_len")}
+    # Arm-defining switches are excluded from the pair identity; everything else
+    # must match so a difference can only come from the mechanism under test.
+    ARM_KEYS = ("enable_prefill_ep_qos", "hicache_nic_h2d", "hicache_nic",
+                "capacities", "max_req_input_len")
+    pair_cfg = {k: v for k, v in cfg.items() if k not in ARM_KEYS}
     report["pair_fingerprint"] = digest([pair_cfg, report["model"], texts, report["workload_sha256"]])
-    if a.arm == "uniq":
+    if a.arm in ("uniq", "hnd"):
         with open(a.paired_default, encoding="utf-8") as f:
             baseline = json.load(f)
         require(baseline.get("schema") == SCHEMA and baseline.get("status") == "passed" and
-                baseline.get("arm") == "default" and baseline["server"]["enable_prefill_ep_qos"] is False,
+                baseline.get("arm") == "default"
+                and baseline["server"]["enable_prefill_ep_qos"] is False
+                and baseline["server"]["hicache_nic_h2d"] is False,
                 "paired default must be a passed measurement from this client (not dry-run)")
         require(report["pair_fingerprint"] == baseline["pair_fingerprint"],
                 "paired default build/version, model, settings, vocabulary or workload differ")
@@ -341,7 +392,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="只输出可重放计划，无网络；缺省行为")
     mode.add_argument("--run", action="store_true", help="在已独占的试验服务上执行")
-    parser.add_argument("--arm", choices=("default", "uniq"), help="预期服务配置；不会修改服务设置")
+    parser.add_argument("--arm", choices=("default", "uniq", "hnd"), help="预期服务配置；不会修改服务设置")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
     parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960))
@@ -361,8 +412,8 @@ def main(argv=None):
         url = urlsplit(a.base_url)
         if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.query or url.fragment:
             parser.error("--base-url must be an HTTP(S) serving URL without credentials/query/fragment")
-        if bool(a.paired_default) != (a.arm == "uniq"):
-            parser.error("provide --paired-default only and always for --run --arm uniq")
+        if bool(a.paired_default) != (a.arm in ("uniq", "hnd")):
+            parser.error("provide --paired-default only and always for --run --arm uniq|hnd")
     a.seed = 1 if a.seed is None else a.seed
     a.input_len = a.input_len or 20480
     if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 < a.evict_count <= 64 and
