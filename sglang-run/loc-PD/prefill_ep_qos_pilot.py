@@ -422,25 +422,25 @@ def post_text(a, path, payload, timeout=120):
     return body
 
 
+def start_profile(a, report):
+    # Only the measured wave belongs in the attribution report. Preparation and
+    # eviction have many more EP calls and would drown the four target requests.
+    post_text(a, "/start_profile", {
+        "output_dir": a.profile_dir,
+        "activities": ["CUDA_PROFILER"] if a.nsys else ["CPU", "GPU"],
+        "profile_prefix": f"{a.arm}-r{a.round}-len{a.input_len}",
+    }, timeout=120)
+    report["profile"] = {"output_dir": a.profile_dir, "started": True, "stopped": False,
+                         "mode": "nsys" if a.nsys else "kineto"}
+
+
 def run(a, report, waves):
-    spec = report["workload"]
     cfg = admit(a, report)
     barrier(a, cfg, report, "preflight")
-    if a.profile_dir:
-        # T3: capture only the four measured requests, after eviction has drained.
-        # Never use profile_by_stage here; it needs num_steps and would stop early.
-        # In nsys mode only cudaProfilerStart/Stop is triggered: no Kineto files.
-        post_text(a, "/start_profile", {
-            "output_dir": a.profile_dir,
-            "activities": ["CUDA_PROFILER"] if a.nsys else ["CPU", "GPU"],
-            "profile_prefix": f"{a.arm}-r{a.round}-len{a.input_len}",
-        }, timeout=120)
-        report["profile"] = {"output_dir": a.profile_dir, "started": True, "stopped": False,
-                             "mode": "nsys" if a.nsys else "kineto"}
     try:
         _run_waves(a, report, waves, cfg)
     finally:
-        if a.profile_dir:
+        if a.profile_dir and report.get("profile", {}).get("started"):
             try:
                 post_text(a, "/stop_profile", {}, timeout=180)
             finally:
@@ -452,6 +452,8 @@ def _run_waves(a, report, waves, cfg):
     with ThreadPoolExecutor(max_workers=4) as workers:
         for wi, wave in enumerate(waves):
             rows = report["requests"][4 * wi:4 * wi + 4]
+            if wi == len(waves) - 1 and a.profile_dir:
+                start_profile(a, report)
             gate = threading.Barrier(4)
             futures = [workers.submit(send_one, a, spec, job, row, gate) for job, row in zip(wave, rows)]
             for f in futures:
