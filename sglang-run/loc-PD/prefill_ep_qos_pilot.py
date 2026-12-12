@@ -413,6 +413,26 @@ def run(a, report, waves):
     spec = report["workload"]
     cfg = admit(a, report)
     barrier(a, cfg, report, "preflight")
+    if a.profile_dir:
+        # T3: capture only the four measured requests, after eviction has drained.
+        # Never use profile_by_stage here; it needs num_steps and would stop early.
+        get_json(a, "/start_profile", {
+            "output_dir": a.profile_dir,
+            "activities": ["CPU", "GPU"],
+            "profile_prefix": f"{a.arm}-r{a.round}-len{a.input_len}",
+        }, timeout=120)
+        report["profile"] = {"output_dir": a.profile_dir, "started": True, "stopped": False}
+    try:
+        _run_waves(a, report, waves, cfg)
+    finally:
+        if a.profile_dir:
+            try:
+                get_json(a, "/stop_profile", {}, timeout=180)
+            finally:
+                report["profile"]["stopped"] = True
+
+
+def _run_waves(a, report, waves, cfg):
     with ThreadPoolExecutor(max_workers=4) as workers:
         for wi, wave in enumerate(waves):
             rows = report["requests"][4 * wi:4 * wi + 4]
@@ -450,6 +470,7 @@ def main(argv=None):
     parser.add_argument("--paired-default", help="uniq 必须指定已通过的同负载 default JSON")
     parser.add_argument("--timeout", type=int, default=600, help="单请求 socket 超时 / 流事件时限（秒）")
     parser.add_argument("--barrier-timeout", type=int, default=60, help="每个排空屏障时限（秒）")
+    parser.add_argument("--profile-dir", help="T3：仅对正式波次采集 CPU/GPU profile 到该目录（两机各看自己的目录）；默认关闭，避免污染 TTFT")
     a = parser.parse_args(argv)
     if a.run:
         if any(x is None for x in (a.arm, a.seed, a.input_len, a.base_url, a.output)):
