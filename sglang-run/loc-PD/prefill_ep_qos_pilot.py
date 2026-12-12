@@ -58,7 +58,7 @@ def segment(a, rank, role, n, index=0):
 
 
 def workload(a):
-    p = a.input_len * 19 // 20
+    p = a.prefix_len if a.prefix_len is not None else a.input_len * 19 // 20
     u = a.input_len - p
     waves = [[] for _ in range(a.evict_count + 2)]
     for r in RANKS:
@@ -479,7 +479,8 @@ def main(argv=None):
     parser.add_argument("--arm", choices=("default", "uniq", "hnd"), help="预期服务配置；不会修改服务设置")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
-    parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960, 197120))
+    parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960, 184320, 197120))
+    parser.add_argument("--prefix-len", type=int, help="覆盖默认 95% 的历史前缀长度；必须为 64 的倍数，用于 98% 等对照")
     parser.add_argument("--evict-count", type=int, default=4, help="每个 DP 的驱逐请求数")
     parser.add_argument("--evict-len", type=int, default=16384, help="每次驱逐的页对齐 token 数")
     parser.add_argument("--token-base", type=int, default=16, help="64 个连续合成 ID；实跑验证服务端普通词表")
@@ -506,6 +507,9 @@ def main(argv=None):
             64 <= a.evict_len <= 131072 and a.evict_len % PAGE == 0 and 0 <= a.token_base <= 2**30 and
             a.timeout > 0 and a.barrier_timeout > 0):
         parser.error("invalid seed/round, eviction dimensions, token base, or timeout")
+    if (a.prefix_len is not None and
+            (a.prefix_len % PAGE or a.prefix_len <= 0 or a.prefix_len >= a.input_len)):
+        parser.error("--prefix-len must be a positive multiple of 64 smaller than --input-len")
     try:
         out = open(a.output, "x", encoding="utf-8") if a.output else nullcontext(sys.stdout)
     except OSError as exc:
