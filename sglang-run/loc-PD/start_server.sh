@@ -103,8 +103,15 @@ listeners=$(ss -H -ltn "( sport = :$PORT or sport = :$DIST_PORT )") || fail 'can
 [[ -z "$listeners" ]] || fail "port $PORT or $DIST_PORT in use; leaving existing services alone"
 printf '[start] node_rank=%s head=%s mem_fraction=%s hicache_ratio=%s log=%s\n' "$NODE_RANK" "$HEAD_ADDR" "$MEM_FRACTION" "$HICACHE_RATIO" "$LOG"
 if [[ -n "$arm" ]]; then
-    # Foreground pilot: lifecycle belongs to this terminal, not every SGLang worker.
-    exec python -m sglang.launch_server "${server_args[@]}" > "$LOG" 2>&1
+    # Background launch in its own session/process group. The PID file records
+    # the group leader so stop_server.sh can end exactly this launch and nothing
+    # else on a shared machine. The launcher returns immediately.
+    PIDFILE="${PIDFILE:-/tmp/glm5-${arm}-rank${NODE_RANK}.pid}"
+    setsid python -m sglang.launch_server "${server_args[@]}" > "$LOG" 2>&1 < /dev/null &
+    leader=$!
+    printf '%s\n' "$leader" >| "$PIDFILE"
+    printf '[start] launched pgid=%s pidfile=%s log=%s\n' "$leader" "$PIDFILE" "$LOG"
+    printf '[start] stop with: bash sglang-run/loc-PD/stop_server.sh %s %s\n' "$NODE_RANK" "$arm"
 else
     nohup python -m sglang.launch_server "${server_args[@]}" > "$LOG" 2>&1 &
     printf '[start] launched pid=%s; log=%s\n' "$!" "$LOG"
