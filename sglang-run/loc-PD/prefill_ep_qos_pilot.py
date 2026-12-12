@@ -448,6 +448,7 @@ def run(a, report, waves):
 
 
 def _run_waves(a, report, waves, cfg):
+    spec = report["workload"]
     with ThreadPoolExecutor(max_workers=4) as workers:
         for wi, wave in enumerate(waves):
             rows = report["requests"][4 * wi:4 * wi + 4]
