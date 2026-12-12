@@ -409,6 +409,19 @@ def send_one(a, spec, job, row, gate):
         row.setdefault("end_monotonic_s", time.perf_counter())
 
 
+def post_text(a, path, payload, timeout=120):
+    """POST and read a plain-text response; profile endpoints are not JSON.
+
+    ``/start_profile`` and ``/stop_profile`` return ``Start profiling.`` /
+    ``Stop profiling. This will take some time.`` as text, so ``get_json`` would
+    raise ``JSONDecodeError`` even on success.
+    """
+    with open_http(a, path, encoded(payload), timeout) as res:
+        body = res.read().decode("utf-8", errors="replace").strip()
+    require(res.status == 200, f"{path} returned HTTP {res.status}: {body[:200]}")
+    return body
+
+
 def run(a, report, waves):
     spec = report["workload"]
     cfg = admit(a, report)
@@ -416,7 +429,7 @@ def run(a, report, waves):
     if a.profile_dir:
         # T3: capture only the four measured requests, after eviction has drained.
         # Never use profile_by_stage here; it needs num_steps and would stop early.
-        get_json(a, "/start_profile", {
+        post_text(a, "/start_profile", {
             "output_dir": a.profile_dir,
             "activities": ["CPU", "GPU"],
             "profile_prefix": f"{a.arm}-r{a.round}-len{a.input_len}",
@@ -427,7 +440,7 @@ def run(a, report, waves):
     finally:
         if a.profile_dir:
             try:
-                get_json(a, "/stop_profile", {}, timeout=180)
+                post_text(a, "/stop_profile", {}, timeout=180)
             finally:
                 report["profile"]["stopped"] = True
 
