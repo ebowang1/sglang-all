@@ -479,7 +479,7 @@ def main(argv=None):
     parser.add_argument("--arm", choices=("default", "uniq", "hnd"), help="预期服务配置；不会修改服务设置")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
-    parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960))
+    parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960, 197120))
     parser.add_argument("--evict-count", type=int, default=4, help="每个 DP 的驱逐请求数")
     parser.add_argument("--evict-len", type=int, default=16384, help="每次驱逐的页对齐 token 数")
     parser.add_argument("--token-base", type=int, default=16, help="64 个连续合成 ID；实跑验证服务端普通词表")
