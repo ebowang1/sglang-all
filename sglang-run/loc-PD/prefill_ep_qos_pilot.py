@@ -76,6 +76,7 @@ def workload(a):
             "P": p, "G": PAGE, "U": u, "evict_count_per_rank": a.evict_count,
             "evict_len": a.evict_len, "token_base": a.token_base, "token_pool_size": 64,
             "requests_per_dp": a.requests_per_dp,
+            "cache_source": a.cache_source,
             "ranks": list(RANKS), "sampling_params": SAMPLING, "requests": manifest}
     return waves, spec
 
@@ -107,7 +108,7 @@ FIXED = {"dp_size": 4, "tp_size": 16, "ep_size": 16, "nnodes": 2, "pp_size": 1,
          "enable_pdmux": False, "disaggregation_mode": "null", "speculative_algorithm": None,
          "enable_hierarchical_cache": True, "disable_radix_cache": False, "page_size": PAGE,
          "enable_cache_report": True, "hicache_write_policy": "write_through",
-         "hicache_io_backend": "kernel", "hicache_storage_backend": None,
+         "hicache_io_backend": "kernel",
          # ServerArgs divides the launcher's 16384-token chunk by DP size.
          "radix_eviction_policy": "lru", "chunked_prefill_size": 16384 // len(RANKS)}
 PAIR_KEYS = ("tokenizer_path", "revision", "weight_version", "dtype", "quantization", "kv_cache_dtype",
@@ -153,7 +154,7 @@ def identity_of(raw):
            if k in raw}
     # Arm switches belong in the identity: a DP on the other mechanism must never
     # pass as part of this arm's server.
-    for key in ("enable_prefill_ep_qos", "hicache_nic_h2d"):
+    for key in ("enable_prefill_ep_qos", "hicache_nic_h2d", "enable_hicache_l3_rdma_qos"):
         cfg[key] = canonical(raw.get(key))
     graph = cfg.get("cuda_graph_config") or {}
     cfg["cuda_graph_config"] = {
@@ -184,8 +185,10 @@ def settings(raw, a):
     expected = {
         **FIXED,
         "model_path": a.model,
-        "enable_prefill_ep_qos": a.arm == "uniq",
+        "enable_prefill_ep_qos": a.arm in ("uniq", "both"),
         "hicache_nic_h2d": a.arm == "hnd",
+        "enable_hicache_l3_rdma_qos": a.arm in ("rdma", "both"),
+        "hicache_storage_backend": "mooncake" if a.cache_source == "storage" else None,
     }
     for key, wanted in expected.items():
         require(key in raw and type(raw[key]) is type(wanted) and raw[key] == wanted,
@@ -232,7 +235,15 @@ def inspect_server(raw, a):
         require(type(r) is int and r in RANKS and r not in ranks, "duplicate/invalid DP state")
         require(positive_int(cap) and positive_int(host) and type(l2["write_drained"]) is bool,
                 f"DP {r}: missing capacity/write-drain evidence")
-        ranks[r] = {"rank": r, "l1_capacity": cap, "host_capacity": host, "write_drained": l2["write_drained"]}
+        storage = st.get("hicache_storage") or {}
+        storage_idle = storage.get("idle") is True
+        if a.cache_source == "storage":
+            require(storage.get("enabled") is True and type(storage.get("idle")) is bool,
+                    f"DP {r}: missing Mooncake storage backup status")
+        ranks[r] = {"rank": r, "l1_capacity": cap, "host_capacity": host,
+                    "write_drained": l2["write_drained"],
+                    "storage_idle": storage_idle,
+                    "storage_backup": storage}
     require(set(ranks) == set(RANKS), "need one live state for each DP 0..3")
     rows = [ranks[r] for r in RANKS]
     version = raw["version"]
@@ -250,9 +261,15 @@ def admit(a, report):
             "input length exceeds reported serving limit")
     eviction = a.evict_count * a.evict_len
     for row in rows:
-        require(eviction >= row["l1_capacity"], f"DP {row['rank']}: increase eviction volume to at least L1 capacity")
-        require(eviction + a.requests_per_dp * (p + PAGE) <= row["host_capacity"],
-                f"DP {row['rank']}: need more L2 or less eviction for {a.requests_per_dp} sessions")
+        if a.cache_source == "storage":
+            # L3 mode must evict the target from both local tiers while leaving
+            # the remote Mooncake copy intact. This is a conservative floor.
+            require(eviction >= row["l1_capacity"] + row["host_capacity"],
+                    f"DP {row['rank']}: L3 mode needs eviction >= L1+L2 capacity")
+        else:
+            require(eviction >= row["l1_capacity"], f"DP {row['rank']}: increase eviction volume to at least L1 capacity")
+            require(eviction + a.requests_per_dp * (p + PAGE) <= row["host_capacity"],
+                    f"DP {row['rank']}: need more L2 or less eviction for {a.requests_per_dp} sessions")
     model = get_json(a, "/model_info")
     require(model["model_path"] == a.model and model["is_generation"] is True and
             "GlmMoeDsaForCausalLM" in model["architectures"], "require a generating GLM-5 DSA server")
@@ -275,16 +292,17 @@ def admit(a, report):
     # Arm-defining switches are excluded from the pair identity; everything else
     # must match so a difference can only come from the mechanism under test.
     ARM_KEYS = ("enable_prefill_ep_qos", "hicache_nic_h2d", "hicache_nic",
-                "capacities", "max_req_input_len")
+                "enable_hicache_l3_rdma_qos", "capacities", "max_req_input_len")
     pair_cfg = {k: v for k, v in cfg.items() if k not in ARM_KEYS}
     report["pair_fingerprint"] = digest([pair_cfg, report["model"], texts, report["workload_sha256"]])
-    if a.arm in ("uniq", "hnd"):
+    if a.arm != "default":
         with open(a.paired_default, encoding="utf-8") as f:
             baseline = json.load(f)
         require(baseline.get("schema") == SCHEMA and baseline.get("status") == "passed" and
                 baseline.get("arm") == "default"
                 and baseline["server"]["enable_prefill_ep_qos"] is False
-                and baseline["server"]["hicache_nic_h2d"] is False,
+                and baseline["server"]["hicache_nic_h2d"] is False
+                and baseline["server"].get("enable_hicache_l3_rdma_qos", False) is False,
                 "paired default must be a passed measurement from this client (not dry-run)")
         require(report["pair_fingerprint"] == baseline["pair_fingerprint"],
                 "paired default build/version, model, settings, vocabulary or workload differ")
@@ -326,7 +344,10 @@ def barrier(a, cfg, report, label):
         require(seen == cfg, "server identity/configuration changed during pilot")
         entry.update(ranks=[dict(row, active_requests=active[row["rank"]]) for row in rows],
                      elapsed_s=time.monotonic() - start)
-        if time.monotonic() <= end and not any(active.values()) and all(row["write_drained"] for row in rows):
+        storage_idle = all(row["storage_idle"] for row in rows)
+        if (time.monotonic() <= end and not any(active.values())
+                and all(row["write_drained"] for row in rows)
+                and (a.cache_source != "storage" or storage_idle)):
             entry["passed"] = True
             return
         time.sleep(min(0.5, max(0, end - time.monotonic())))
@@ -348,14 +369,19 @@ def events(response, deadline):
                 yield now, payload
 
 
-def check_meta(meta, row, ids_len, expected_host):
+def check_meta(meta, row, ids_len, expected_tokens, cache_source):
     counts = meta.get("cached_tokens_details")
     total = meta.get("cached_tokens")
     # A cold request has no details in SGLang. Never infer a missing host/device count for a hit.
     if counts is None and type(total) is int and total == 0:
         counts = {"device": 0, "host": 0}
     counts = counts or {}
-    want = {"host": expected_host, "device": 0, "storage": 0, "total": expected_host}
+    want = {
+        "host": expected_tokens if cache_source == "host" else 0,
+        "device": 0,
+        "storage": expected_tokens if cache_source == "storage" else 0,
+        "total": expected_tokens,
+    }
     cache = {"host": counts.get("host"), "device": counts.get("device"),
              "storage": counts.get("storage", 0), "total": total}
     row.update(cache=cache, expected_cache=want, dp_rank=meta.get("dp_rank"),
@@ -399,7 +425,7 @@ def send_one(a, spec, job, row, gate):
             else:
                 meta = json.load(res)["meta_info"]
             row["end_monotonic_s"] = time.perf_counter()
-        check_meta(meta, row, len(ids), spec["P"] if measure else 0)
+        check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"])
         row["status"] = "passed"
     except Exception as exc:
         row["error"] = f"{type(exc).__name__}: {exc}"
@@ -407,7 +433,7 @@ def send_one(a, spec, job, row, gate):
             # A truncated stream may already contain useful observations; keep them
             # without accepting the failed request or including it in a valid rate.
             try:
-                check_meta(meta, row, len(ids), spec["P"] if measure else 0)
+                check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"])
             except (ValueError, AttributeError, TypeError):
                 pass
     finally:
@@ -485,7 +511,8 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="只输出可重放计划，无网络；缺省行为")
     mode.add_argument("--run", action="store_true", help="在已独占的试验服务上执行")
-    parser.add_argument("--arm", choices=("default", "uniq", "hnd"), help="预期服务配置；不会修改服务设置")
+    parser.add_argument("--arm", choices=("default", "uniq", "hnd", "rdma", "both"), help="预期服务配置；不会修改服务设置")
+    parser.add_argument("--cache-source", choices=("host", "storage"), default="host", help="正式前缀必须来自 L2 Host 或 Mooncake L3 storage")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
     parser.add_argument("--requests-per-dp", type=int, default=1, help="每个 DP 的独立并发会话数；用于跨请求重叠对照")
@@ -509,8 +536,10 @@ def main(argv=None):
         url = urlsplit(a.base_url)
         if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.query or url.fragment:
             parser.error("--base-url must be an HTTP(S) serving URL without credentials/query/fragment")
-        if bool(a.paired_default) != (a.arm in ("uniq", "hnd")):
-            parser.error("provide --paired-default only and always for --run --arm uniq|hnd")
+        if bool(a.paired_default) != (a.arm != "default"):
+            parser.error("provide --paired-default for every non-default measurement arm")
+        if a.arm in ("rdma", "both") and a.cache_source != "storage":
+            parser.error("rdma/both arms currently require --cache-source storage")
     a.seed = 1 if a.seed is None else a.seed
     a.input_len = a.input_len or 20480
     if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 < a.evict_count <= 64 and

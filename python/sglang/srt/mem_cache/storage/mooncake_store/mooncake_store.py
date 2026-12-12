@@ -251,6 +251,16 @@ class MooncakeBaseStore:
     def __init__(self):
         self.store = None
         self.config = None
+        self.enable_hicache_l3_rdma_qos = False
+        try:
+            from sglang.srt.server_args import get_global_server_args
+
+            self.enable_hicache_l3_rdma_qos = (
+                get_global_server_args().enable_hicache_l3_rdma_qos
+            )
+        except ValueError:
+            # Direct users of the storage API may not initialize global server args.
+            pass
 
     def _import_mooncake_store(self):
         try:
@@ -291,7 +301,20 @@ class MooncakeBaseStore:
             raise RuntimeError("Mooncake store is not initialized.")
         ptr = tensor.data_ptr()
         size = tensor.numel() * tensor.element_size()
-        ret_code = self.store.register_buffer(ptr, size)
+        try:
+            ret_code = self.store.register_buffer(ptr, size, "cpu:0")
+        except TypeError as err:
+            if self.enable_hicache_l3_rdma_qos:
+                raise RuntimeError(
+                    "--enable-hicache-l3-rdma-qos requires Mooncake "
+                    "register_buffer(ptr, size, location) support."
+                ) from err
+            logger.warning(
+                "The installed Mooncake version does not support the location "
+                "parameter in register_buffer(). Retrying with the legacy "
+                "two-parameter API."
+            )
+            ret_code = self.store.register_buffer(ptr, size)
         if ret_code != 0:
             logger.error(f"Failed to register buffer, error code: {ret_code}")
             raise RuntimeError(
@@ -422,14 +445,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     logger.debug("Failed to reuse initialized mooncake transfer engine")
 
                 # Only reuse the shared MooncakeTransferEngine when its
-                # configuration matches the one used by MooncakeStore.
-                if (
+                # configuration matches the one used by MooncakeStore. Mooncake
+                # represents an unspecified IB device as either "" or None.
+                reuse_shared_engine = (
                     self._shared_mooncake_transfer_engine is not None
-                    and device_name
-                    == self._shared_mooncake_transfer_engine.get_ib_device()
+                    and (device_name or "")
+                    == (self._shared_mooncake_transfer_engine.get_ib_device() or "")
                     and self.config.metadata_server == "P2PHANDSHAKE"
                     and self.config.protocol == "rdma"
-                ):
+                )
+                if self.enable_hicache_l3_rdma_qos and not reuse_shared_engine:
+                    raise RuntimeError(
+                        "--enable-hicache-l3-rdma-qos requires reusing an "
+                        "initialized shared Mooncake transfer engine with a "
+                        "matching IB device and P2PHANDSHAKE/rdma configuration."
+                    )
+                if reuse_shared_engine:
                     client_hostname = (
                         self._shared_mooncake_transfer_engine.get_session_id()
                     )
@@ -486,6 +517,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
             self.warmup()
             logger.info("Mooncake store warmup successfully.")
+
+            if self.enable_hicache_l3_rdma_qos:
+                from sglang.srt.mem_cache.l3_rdma_qos import register_engine
+
+                qos_config = extra_config or {}
+                register_engine(
+                    self._shared_mooncake_transfer_engine,
+                    qos_config.get("rdma_qos_targets"),
+                    local_dev=qos_config.get("rdma_qos_local_dev", "cpu:0"),
+                    remote_dev=qos_config.get("rdma_qos_remote_dev", "cpu:0"),
+                )
 
             self.enable_storage_metrics = False
             if storage_config is not None:

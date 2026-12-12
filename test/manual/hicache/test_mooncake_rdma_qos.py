@@ -1,0 +1,317 @@
+"""Dependency-free tests for Mooncake shared-engine and Host registration QoS."""
+
+import ast
+import importlib.util
+import sys
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+_ROOT = Path(__file__).resolve().parents[3]
+_MOONCAKE_PATH = (
+    _ROOT
+    / "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py"
+)
+
+
+class FakeTensor:
+    def data_ptr(self):
+        return 1234
+
+    def numel(self):
+        return 8
+
+    def element_size(self):
+        return 4
+
+
+class TestMooncakeRdmaQos(unittest.TestCase):
+    def setUp(self):
+        self.server_args = SimpleNamespace(enable_hicache_l3_rdma_qos=False)
+        self.shared_device = None
+        self.shared_engine = SimpleNamespace(
+            get_ib_device=lambda: self.shared_device,
+            get_session_id=lambda: "shared-host:1234",
+            get_engine=lambda: "shared-engine",
+        )
+        self.created_stores = []
+        self._load_module()
+
+    def _load_module(self):
+        created_stores = self.created_stores
+
+        class FakeMooncakeDistributedStore:
+            def __init__(self):
+                self.setup_calls = []
+                self.warmup_value = None
+                created_stores.append(self)
+
+            def setup(self, *args, **kwargs):
+                self.setup_calls.append((args, kwargs))
+                return 0
+
+            def put(self, key, value):
+                self.warmup_value = value
+                return 0
+
+            def is_exist(self, key):
+                return 1
+
+            def get(self, key):
+                return self.warmup_value
+
+        class FakeHiCacheStorage:
+            def register_mem_pool_host(self, mem_pool_host):
+                self.mem_pool_host = mem_pool_host
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.Tensor = FakeTensor
+        fake_torch.dtype = object
+        fake_torch.uint8 = object()
+
+        mooncake = types.ModuleType("mooncake")
+        mooncake_store = types.ModuleType("mooncake.store")
+        mooncake_store.MooncakeDistributedStore = FakeMooncakeDistributedStore
+
+        hicache_storage = types.ModuleType("sglang.srt.mem_cache.hicache_storage")
+        hicache_storage.HiCacheStorage = FakeHiCacheStorage
+        hicache_storage.HiCacheStorageConfig = object
+        hicache_storage.HiCacheStorageExtraInfo = object
+        hicache_storage.PoolHitPolicy = object
+        hicache_storage.PoolName = SimpleNamespace(
+            KV="kv",
+            DRAFT="draft",
+            MAMBA="mamba",
+            INDEXER="indexer",
+            DEEPSEEK_V4_C4="deepseek_v4_c4",
+            DEEPSEEK_V4_C4_INDEXER="deepseek_v4_c4_indexer",
+            DEEPSEEK_V4_C128="deepseek_v4_c128",
+            DEEPSEEK_V4_C4_STATE="deepseek_v4_c4_state",
+            DEEPSEEK_V4_C4_INDEXER_STATE="deepseek_v4_c4_indexer_state",
+            DEEPSEEK_V4_C128_STATE="deepseek_v4_c128_state",
+            SWA="swa",
+        )
+        hicache_storage.PoolTransfer = object
+        hicache_storage.PoolTransferResult = object
+
+        memory_pool_host = types.ModuleType("sglang.srt.mem_cache.memory_pool_host")
+        memory_pool_host.HostKVCache = type("HostKVCache", (), {})
+        memory_pool_host.HostTensorAllocator = type("HostTensorAllocator", (), {})
+        memory_pool_host.MLATokenToKVPoolHost = type("MLATokenToKVPoolHost", (), {})
+
+        environ = types.ModuleType("sglang.srt.environ")
+        environ.envs = SimpleNamespace()
+        metrics = types.ModuleType("sglang.srt.observability.metrics_collector")
+        metrics.StorageMetrics = object
+        server_args = types.ModuleType("sglang.srt.server_args")
+        server_args.get_global_server_args = lambda: self.server_args
+        parallel_state = types.ModuleType("sglang.srt.distributed.parallel_state")
+        parallel_state.get_mooncake_transfer_engine = lambda: self.shared_engine
+        l3_qos = types.ModuleType("sglang.srt.mem_cache.l3_rdma_qos")
+        l3_qos.register_engine = lambda *args, **kwargs: setattr(
+            self, "registered_engine", (args, kwargs)
+        )
+
+        modules = {
+            "torch": fake_torch,
+            "requests": types.ModuleType("requests"),
+            "mooncake": mooncake,
+            "mooncake.store": mooncake_store,
+            "sglang.srt.environ": environ,
+            "sglang.srt.mem_cache.hicache_storage": hicache_storage,
+            "sglang.srt.mem_cache.memory_pool_host": memory_pool_host,
+            "sglang.srt.observability.metrics_collector": metrics,
+            "sglang.srt.server_args": server_args,
+            "sglang.srt.distributed.parallel_state": parallel_state,
+            "sglang.srt.mem_cache.l3_rdma_qos": l3_qos,
+        }
+        self.module_patcher = patch.dict("sys.modules", modules)
+        self.module_patcher.start()
+        self.addCleanup(self.module_patcher.stop)
+
+        module_name = "_mooncake_store_rdma_qos_test"
+        spec = importlib.util.spec_from_file_location(module_name, _MOONCAKE_PATH)
+        self.mc = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = self.mc
+        spec.loader.exec_module(self.mc)
+
+    def _make_store(self, device_name="", metadata_server="P2PHANDSHAKE", protocol="rdma", extra_config=None):
+        config = self.mc.MooncakeStoreConfig(
+            local_hostname="local-host",
+            metadata_server=metadata_server,
+            global_segment_size=1024,
+            protocol=protocol,
+            device_name=device_name,
+            master_server_address="127.0.0.1:50051",
+            master_metrics_port=9000,
+            check_server=False,
+            standalone_storage=False,
+            client_server_address="127.0.0.1:50052",
+        )
+        storage_config = SimpleNamespace(
+            extra_config=extra_config or {},
+            tp_size=1,
+            tp_rank=0,
+            is_mla_model=False,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            enable_storage_metrics=False,
+            should_split_heads=False,
+        )
+        with patch.object(self.mc.MooncakeStore, "_load_config", return_value=config):
+            return self.mc.MooncakeStore(storage_config)
+
+    def test_empty_device_and_none_shared_device_are_equivalent(self):
+        self.server_args.enable_hicache_l3_rdma_qos = True
+        for configured_device, shared_device in (("", None), (None, "")):
+            with self.subTest(
+                configured_device=configured_device, shared_device=shared_device
+            ):
+                self.shared_device = shared_device
+                self._make_store(device_name=configured_device)
+                args, _ = self.created_stores[-1].setup_calls[0]
+                self.assertEqual(args[0], "shared-host:1234")
+                self.assertEqual(args[7], "shared-engine")
+
+    def test_non_p2p_or_non_rdma_does_not_reuse_shared_engine(self):
+        self.shared_device = None
+        for metadata_server, protocol in (
+            ("P2PHANDSHAKE", "tcp"),
+            ("http://metadata", "rdma"),
+        ):
+            with self.subTest(metadata_server=metadata_server, protocol=protocol):
+                self._make_store(
+                    metadata_server=metadata_server,
+                    protocol=protocol,
+                )
+                args, _ = self.created_stores[-1].setup_calls[0]
+                self.assertEqual(args[0], "local-host")
+                self.assertIsNone(args[7])
+
+    def test_qos_rejects_missing_or_mismatched_shared_engine(self):
+        self.server_args.enable_hicache_l3_rdma_qos = True
+        self.shared_engine = None
+        with self.assertRaisesRegex(RuntimeError, "shared Mooncake transfer engine"):
+            self._make_store()
+        self.assertEqual(self.created_stores[-1].setup_calls, [])
+
+        self.shared_engine = SimpleNamespace(
+            get_ib_device=lambda: "mlx5_1",
+            get_session_id=lambda: "shared-host:1234",
+            get_engine=lambda: "shared-engine",
+        )
+        with self.assertRaisesRegex(RuntimeError, "matching IB device"):
+            self._make_store(device_name="mlx5_0")
+        self.assertEqual(self.created_stores[-1].setup_calls, [])
+
+    def test_qos_registers_shared_engine_after_store_warmup(self):
+        self.server_args.enable_hicache_l3_rdma_qos = True
+        targets = ["store-a:1234", "store-b:1234"]
+        self._make_store(
+            extra_config={
+                "rdma_qos_targets": targets,
+                "rdma_qos_local_dev": "cpu:0",
+                "rdma_qos_remote_dev": "cpu:0",
+            }
+        )
+        args, kwargs = self.registered_engine
+        self.assertIs(args[0], self.shared_engine)
+        self.assertEqual(args[1], targets)
+        self.assertEqual(kwargs["local_dev"], "cpu:0")
+
+    def test_host_buffer_registration_passes_explicit_cpu_location(self):
+        base = self.mc.MooncakeBaseStore()
+
+        class ModernStore:
+            def __init__(self):
+                self.calls = []
+
+            def register_buffer(self, ptr, size, location):
+                self.calls.append((ptr, size, location))
+                return 0
+
+        base.store = ModernStore()
+        base.register_buffer(FakeTensor())
+        self.assertEqual(base.store.calls, [(1234, 32, "cpu:0")])
+
+    def test_non_qos_can_fall_back_to_legacy_two_argument_registration(self):
+        base = self.mc.MooncakeBaseStore()
+
+        class LegacyStore:
+            def __init__(self):
+                self.calls = []
+
+            def register_buffer(self, *args):
+                self.calls.append(args)
+                if len(args) == 3:
+                    raise TypeError("legacy API takes two arguments")
+                return 0
+
+        base.store = LegacyStore()
+        base.register_buffer(FakeTensor())
+        self.assertEqual(
+            base.store.calls,
+            [(1234, 32, "cpu:0"), (1234, 32)],
+        )
+
+    def test_qos_does_not_fall_back_to_legacy_two_argument_registration(self):
+        self.server_args.enable_hicache_l3_rdma_qos = True
+        base = self.mc.MooncakeBaseStore()
+
+        class LegacyStore:
+            def __init__(self):
+                self.calls = []
+
+            def register_buffer(self, *args):
+                self.calls.append(args)
+                raise TypeError("legacy API takes two arguments")
+
+        base.store = LegacyStore()
+        with self.assertRaisesRegex(RuntimeError, "location"):
+            base.register_buffer(FakeTensor())
+        self.assertEqual(base.store.calls, [(1234, 32, "cpu:0")])
+
+
+class TestServerArgsDeclaration(unittest.TestCase):
+    def test_l3_rdma_qos_field_and_cli_flag_are_declared_without_imports(self):
+        tree = ast.parse(
+            (_ROOT / "python/sglang/srt/server_args.py").read_text(encoding="utf-8")
+        )
+        server_args = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "ServerArgs"
+        )
+        fields = {
+            node.target.id: node.value
+            for node in server_args.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        }
+        self.assertIs(fields["enable_hicache_l3_rdma_qos"].value, False)
+
+        cli_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "--enable-hicache-l3-rdma-qos"
+        ]
+        self.assertEqual(len(cli_calls), 1)
+        actions = {
+            keyword.arg: keyword.value.value
+            for keyword in cli_calls[0].keywords
+            if keyword.arg == "action" and isinstance(keyword.value, ast.Constant)
+        }
+        self.assertEqual(actions, {"action": "store_true"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

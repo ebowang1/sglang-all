@@ -3604,6 +3604,7 @@ class Scheduler(
                     and controller.write_stream.query()
                 ),
             }
+            ret["hicache_storage"] = controller.storage_backup_status()
 
         if (
             not self.spec_algorithm.is_none()

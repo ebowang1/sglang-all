@@ -563,8 +563,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Get available memory before model loading.
         # Stored for later use by alloc_memory_pool().
         self.pre_model_load_memory = self.init_torch_distributed()
-        if server_args.enable_prefill_ep_qos and not self.is_draft_worker:
-            # init_torch_distributed has selected this worker's CUDA device.
+        if (
+            server_args.enable_prefill_ep_qos
+            or server_args.enable_hicache_l3_rdma_qos
+        ) and not self.is_draft_worker:
+            # The same stream-ordered window can drive SM copies and RDMA READ.
             initialize_signal(self.device, self.gpu_id)
 
         # Initialize MooncakeTransferEngine
@@ -3283,7 +3286,10 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
     def _prefill_ep_qos_scope(self, forward_batch: ForwardBatch):
         if (
-            not self.server_args.enable_prefill_ep_qos
+            not (
+                self.server_args.enable_prefill_ep_qos
+                or self.server_args.enable_hicache_l3_rdma_qos
+            )
             or self.is_draft_worker
             or self.server_args.enable_two_batch_overlap
             # DeepGEMM precompile inserts a TP barrier inside dispatch.

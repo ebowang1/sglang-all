@@ -306,8 +306,13 @@ class HiCacheController:
 
         self.device = self.mem_pool_device.device
         from sglang.srt.mem_cache.prefill_ep_qos import registered_signal
+        from sglang.srt.server_args import get_global_server_args
 
-        self._prefill_ep_qos_signal = registered_signal(self.device)
+        self._prefill_ep_qos_signal = (
+            registered_signal(self.device)
+            if get_global_server_args().enable_prefill_ep_qos
+            else None
+        )
         if self._prefill_ep_qos_signal is not None:
             from sglang.srt.mem_cache.memory_pool_host import bind_prefill_ep_qos
 
@@ -431,6 +436,7 @@ class HiCacheController:
         self.prefetch_revoke_queue: Queue[str] = Queue()
         self.ack_backup_queue: Queue[StorageOperation] = Queue()
         self.host_mem_release_queue: Queue[torch.Tensor] = Queue()
+        self._storage_backup_active = 0
 
         self.prefetch_thread.start()
         self.backup_thread.start()
@@ -1136,6 +1142,21 @@ class HiCacheController:
             except Empty:
                 continue
 
+    def storage_backup_status(self):
+        """Read-only storage quiescence evidence for controlled experiments."""
+        if not self.enable_storage:
+            return {"enabled": False, "idle": True}
+        queued = self.backup_queue.qsize()
+        active = self._storage_backup_active
+        acknowledged = self.ack_backup_queue.qsize()
+        return {
+            "enabled": True,
+            "queued": queued,
+            "active": active,
+            "acknowledged": acknowledged,
+            "idle": queued == 0 and active == 0 and acknowledged == 0,
+        }
+
     def write_storage(
         self,
         host_indices: torch.Tensor,
@@ -1268,9 +1289,13 @@ class HiCacheController:
                 if operation is None:
                     continue
 
-                if not self.backup_skip:
-                    self._page_backup(operation)
-                self.ack_backup_queue.put(operation)
+                self._storage_backup_active += 1
+                try:
+                    if not self.backup_skip:
+                        self._page_backup(operation)
+                    self.ack_backup_queue.put(operation)
+                finally:
+                    self._storage_backup_active -= 1
 
             except Empty:
                 continue

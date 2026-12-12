@@ -80,6 +80,16 @@ class HiCacheQosSignal:
             )
             self._address = self.mapped_host_address(self._words)
 
+    @property
+    def host_address(self) -> int:
+        """Host virtual address watched by RDMA controllers.
+
+        ``_address`` is the CUDA-visible alias and must not be dereferenced by
+        a CPU thread. The watcher and the GPU marker intentionally use distinct
+        aliases of the same pinned words.
+        """
+        return self._words.data_ptr()
+
     def mapped_host_address(self, tensor: torch.Tensor) -> int:
         """Return the device-visible address of the first byte of this CPU view."""
         if tensor.device.type != "cpu" or not tensor.numel():
