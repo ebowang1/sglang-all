@@ -440,7 +440,8 @@ def run(a, report, waves):
     try:
         _run_waves(a, report, waves, cfg)
     finally:
-        if a.profile_dir and report.get("profile", {}).get("started"):
+        if (a.profile_dir and isinstance(report.get("profile"), dict)
+                and report["profile"].get("started")):
             try:
                 post_text(a, "/stop_profile", {}, timeout=180)
             finally:
