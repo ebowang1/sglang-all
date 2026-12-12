@@ -135,6 +135,45 @@ def canonical(value):
     return repr(value)
 
 
+GRAPH_PHASES = ("decode", "prefill")
+# Fields the scheduler resolves or mutates after launch. The head copy of
+# server_args keeps the pre-resolution value (None) while a DP reports the
+# effective one, and the decode graph shape list grows during capture. Comparing
+# them literally can never match, so only the stable identity is kept.
+RESOLVED_AT_RUNTIME = ("prefill_attention_backend", "decode_attention_backend")
+
+
+def identity_of(raw):
+    """Extract the arm-relevant settings that are stable across head and DP."""
+    cfg = {k: canonical(raw[k]) for k in (*FIXED, "model_path", *PAIR_KEYS)
+           if k in raw}
+    # Arm switches belong in the identity: a DP on the other mechanism must never
+    # pass as part of this arm's server.
+    for key in ("enable_prefill_ep_qos", "hicache_nic_h2d"):
+        cfg[key] = canonical(raw.get(key))
+    graph = cfg.get("cuda_graph_config") or {}
+    cfg["cuda_graph_config"] = {
+        phase: {"backend": (graph.get(phase) or {}).get("backend")}
+        for phase in GRAPH_PHASES
+    }
+    for key in RESOLVED_AT_RUNTIME:
+        # Keep the value only when both sides actually report one.
+        cfg.pop(key, None)
+    # The build fingerprint decides whether two arms are comparable at all.
+    cfg["qos_build"] = (raw.get("extra_metric_labels") or {}).get("qos_build")
+    return cfg
+
+
+def same_identity(a, b):
+    """Return the first differing key, or None when the two identities match."""
+    for key in sorted(set(a) | set(b)):
+        if key not in a or key not in b:
+            return key
+        if a[key] != b[key]:
+            return key
+    return None
+
+
 def settings(raw, a):
     # `hnd` and `uniq` are alternative measurement arms; both must show the other
     # mechanism off, so a partially configured server can never be reported as clean.
@@ -175,9 +214,15 @@ def settings(raw, a):
 
 def inspect_server(raw, a):
     cfg = settings(raw, a)
+    # Compare only the arm-stable identity; the head copy keeps pre-resolution
+    # attention backends and a shorter decode graph list than a live DP.
+    head_identity = identity_of(raw)
     ranks = {}
     for st in raw["internal_states"]:
-        require(settings(st, a) == cfg, "DP-reported settings/build differ from head")
+        differ = same_identity(head_identity, identity_of(st))
+        require(differ is None,
+                f"DP state differs from head at {differ!r}; "
+                f"head={head_identity.get(differ)!r} dp={identity_of(st).get(differ)!r}")
         l2 = st["hicache_l2"]
         r, cap, host = l2["dp_rank"], st["memory_usage"]["token_capacity"], l2["host_token_capacity"]
         require(type(r) is int and r in RANKS and r not in ranks, "duplicate/invalid DP state")
