@@ -57,6 +57,11 @@ unset NVSHMEM_HCA_PE_MAPPING || true
 export NVSHMEM_IB_GID_INDEX=3
 
 if [[ -n "$arm" ]]; then
+    # Large Host KV pools may exceed the image's 64-KiB memlock limit. Opt in
+    # explicitly for this process tree; do not change the container's config.
+    if [[ "${UNLIMITED_MEMLOCK:-0}" == 1 ]]; then
+        ulimit -l unlimited || fail 'cannot raise memlock for this launch'
+    fi
     # Fail closed. This check does not replace a reservation on both hosts.
     gpu_inventory=$(nvidia-smi --query-gpu=name --format=csv,noheader) || fail 'GPU inventory unavailable'
     mapfile -t gpu_names <<< "$gpu_inventory"
