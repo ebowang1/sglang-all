@@ -62,16 +62,20 @@ def workload(a):
     u = a.input_len - p
     waves = [[] for _ in range(a.evict_count + 2)]
     for r in RANKS:
-        prefix = segment(a, r, "prefix", p)
-        waves[0].append(("fill", r, prefix + segment(a, r, "guard", PAGE)))
+        for session in range(a.requests_per_dp):
+            # Session index keeps prefixes, guard tails and new tails disjoint,
+            # so N concurrent requests cannot silently collapse into one hit.
+            prefix = segment(a, r, "prefix", p, session)
+            waves[0].append(("fill", r, prefix + segment(a, r, "guard", PAGE, session)))
+            waves[-1].append(("measure", r, prefix + segment(a, r, "new", u, session)))
         for i in range(a.evict_count):
             waves[i + 1].append((f"evict_{i}", r, segment(a, r, "evict", a.evict_len, i)))
-        waves[-1].append(("measure", r, prefix + segment(a, r, "new", u)))
     manifest = [{"phase": phase, "routed_dp_rank": r, "input_len": len(ids),
                  "input_sha256": digest(ids)} for wave in waves for phase, r, ids in wave]
     spec = {"schema": SCHEMA, "seed": a.seed, "round": a.round, "input_len": a.input_len,
             "P": p, "G": PAGE, "U": u, "evict_count_per_rank": a.evict_count,
             "evict_len": a.evict_len, "token_base": a.token_base, "token_pool_size": 64,
+            "requests_per_dp": a.requests_per_dp,
             "ranks": list(RANKS), "sampling_params": SAMPLING, "requests": manifest}
     return waves, spec
 
@@ -247,7 +251,8 @@ def admit(a, report):
     eviction = a.evict_count * a.evict_len
     for row in rows:
         require(eviction >= row["l1_capacity"], f"DP {row['rank']}: increase eviction volume to at least L1 capacity")
-        require(eviction + p + PAGE <= row["host_capacity"], f"DP {row['rank']}: need more L2 or less eviction")
+        require(eviction + a.requests_per_dp * (p + PAGE) <= row["host_capacity"],
+                f"DP {row['rank']}: need more L2 or less eviction for {a.requests_per_dp} sessions")
     model = get_json(a, "/model_info")
     require(model["model_path"] == a.model and model["is_generation"] is True and
             "GlmMoeDsaForCausalLM" in model["architectures"], "require a generating GLM-5 DSA server")
@@ -450,12 +455,15 @@ def run(a, report, waves):
 
 def _run_waves(a, report, waves, cfg):
     spec = report["workload"]
-    with ThreadPoolExecutor(max_workers=4) as workers:
+    cursor = 0
+    with ThreadPoolExecutor(max_workers=4 * a.requests_per_dp) as workers:
         for wi, wave in enumerate(waves):
-            rows = report["requests"][4 * wi:4 * wi + 4]
+            count = len(wave)
+            rows = report["requests"][cursor:cursor + count]
+            cursor += count
             if wi == len(waves) - 1 and a.profile_dir:
                 start_profile(a, report)
-            gate = threading.Barrier(4)
+            gate = threading.Barrier(count)
             futures = [workers.submit(send_one, a, spec, job, row, gate) for job, row in zip(wave, rows)]
             for f in futures:
                 f.result()
@@ -463,12 +471,13 @@ def _run_waves(a, report, waves, cfg):
                 ok = sum(row["status"] == "passed" for row in rows)
                 starts = [row["start_monotonic_s"] for row in rows if "start_monotonic_s" in row]
                 window = max(row["end_monotonic_s"] for row in rows) - min(starts) if starts else None
-                report["wave"] = {"attempted": 4, "passed": ok, "window_s": window,
-                                  "window_service_rate_req_s": 4 / window if ok == 4 and window else None}
+                report["wave"] = {"attempted": count, "passed": ok, "window_s": window,
+                                  "window_service_rate_req_s": count / window if ok == count and window else None}
             require(all(row["status"] == "passed" for row in rows),
                     "; ".join(f"{row['phase']}:DP{row['routed_dp_rank']} {row['error']}" for row in rows if row["error"]))
             if wi in (0, len(waves) - 2):
                 barrier(a, cfg, report, wave[0][0])
+    assert cursor == len(report["requests"])
 
 
 def main(argv=None):
@@ -479,6 +488,7 @@ def main(argv=None):
     parser.add_argument("--arm", choices=("default", "uniq", "hnd"), help="预期服务配置；不会修改服务设置")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
+    parser.add_argument("--requests-per-dp", type=int, default=1, help="每个 DP 的独立并发会话数；用于跨请求重叠对照")
     parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960, 184320, 197120))
     parser.add_argument("--prefix-len", type=int, help="覆盖默认 95% 的历史前缀长度；必须为 64 的倍数，用于 98% 等对照")
     parser.add_argument("--evict-count", type=int, default=4, help="每个 DP 的驱逐请求数")
@@ -505,8 +515,8 @@ def main(argv=None):
     a.input_len = a.input_len or 20480
     if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 < a.evict_count <= 64 and
             64 <= a.evict_len <= 131072 and a.evict_len % PAGE == 0 and 0 <= a.token_base <= 2**30 and
-            a.timeout > 0 and a.barrier_timeout > 0):
-        parser.error("invalid seed/round, eviction dimensions, token base, or timeout")
+            a.timeout > 0 and a.barrier_timeout > 0 and 1 <= a.requests_per_dp <= 8):
+        parser.error("invalid seed/round, requests-per-dp, eviction dimensions, token base, or timeout")
     if (a.prefix_len is not None and
             (a.prefix_len % PAGE or a.prefix_len <= 0 or a.prefix_len >= a.input_len)):
         parser.error("--prefix-len must be a positive multiple of 64 smaller than --input-len")
