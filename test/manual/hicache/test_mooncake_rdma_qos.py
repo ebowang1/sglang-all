@@ -277,6 +277,79 @@ class TestMooncakeRdmaQos(unittest.TestCase):
         self.assertEqual(base.store.calls, [(1234, 32, "cpu:0")])
 
 
+class TestL3RdmaWatcherLifecycle(unittest.TestCase):
+    def setUp(self):
+        class FakeEngine:
+            def __init__(self):
+                self.active = False
+                self.register_calls = []
+                self.unregister_calls = 0
+
+            def register_pause_signal(self, *args):
+                self.register_calls.append(args)
+                self.active = True
+                return 0
+
+            def unregister_pause_signal(self):
+                self.unregister_calls += 1
+                self.active = False
+                return 0
+
+            def pause_watcher_errors(self):
+                return 0
+
+        self.FakeEngine = FakeEngine
+        self.prefill_qos = types.ModuleType(
+            "sglang.srt.mem_cache.prefill_ep_qos"
+        )
+        self.prefill_qos.registered_signal = lambda gpu_id: SimpleNamespace(
+            host_address=1000 + gpu_id
+        )
+        self.module_patcher = patch.dict(
+            "sys.modules",
+            {"sglang.srt.mem_cache.prefill_ep_qos": self.prefill_qos},
+        )
+        self.module_patcher.start()
+        self.addCleanup(self.module_patcher.stop)
+
+        module_name = "_l3_rdma_qos_lifecycle_test"
+        spec = importlib.util.spec_from_file_location(
+            module_name, _ROOT / "python/sglang/srt/mem_cache/l3_rdma_qos.py"
+        )
+        self.l3 = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = self.l3
+        spec.loader.exec_module(self.l3)
+        self.addCleanup(self.l3._unregister_all)
+
+    def _shared_engine(self, engine):
+        return SimpleNamespace(gpu_id=0, engine=engine)
+
+    def test_same_engine_reregistration_keeps_new_watcher_active(self):
+        engine = self.FakeEngine()
+        shared = self._shared_engine(engine)
+        self.l3.register_engine(shared, ["store-a:1234"])
+        self.l3.register_engine(shared, ["store-b:1234"])
+
+        self.assertEqual(engine.unregister_calls, 0)
+        self.assertTrue(engine.active)
+        self.assertEqual(len(engine.register_calls), 2)
+        self.assertEqual(engine.register_calls[-1][2], ["store-b:1234"])
+        self.assertIs(self.l3._engines[0], shared)
+
+    def test_replacing_engine_unregisters_only_the_old_watcher(self):
+        old_engine = self.FakeEngine()
+        new_engine = self.FakeEngine()
+        self.l3.register_engine(self._shared_engine(old_engine), ["store-a:1234"])
+        new_shared = self._shared_engine(new_engine)
+        self.l3.register_engine(new_shared, ["store-b:1234"])
+
+        self.assertEqual(old_engine.unregister_calls, 1)
+        self.assertFalse(old_engine.active)
+        self.assertEqual(new_engine.unregister_calls, 0)
+        self.assertTrue(new_engine.active)
+        self.assertIs(self.l3._engines[0], new_shared)
+
+
 class TestServerArgsDeclaration(unittest.TestCase):
     def test_l3_rdma_qos_field_and_cli_flag_are_declared_without_imports(self):
         tree = ast.parse(

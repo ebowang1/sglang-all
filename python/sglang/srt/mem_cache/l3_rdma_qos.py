@@ -63,7 +63,10 @@ def register_engine(shared_engine, targets, *, local_dev="cpu:0", remote_dev="cp
         raise RuntimeError(f"Failed to register Mooncake RDMA watcher: rc={rc}")
     with _lock:
         previous = _engines.pop(gpu_id, None)
-        if previous is not None:
+        # register_pause_signal() already replaces the watcher on this C++
+        # engine. Unregistering the same Python wrapper here would tear down
+        # the newly registered watcher and leave _engines with an inactive one.
+        if previous is not None and previous.engine is not engine:
             previous.engine.unregister_pause_signal()
         _engines[gpu_id] = shared_engine
     logger.info(
