@@ -107,7 +107,20 @@ if [[ -n "$arm" ]]; then
     # the group leader so stop_server.sh can end exactly this launch and nothing
     # else on a shared machine. The launcher returns immediately.
     PIDFILE="${PIDFILE:-/tmp/glm5-${arm}-rank${NODE_RANK}.pid}"
-    setsid python -m sglang.launch_server "${server_args[@]}" > "$LOG" 2>&1 < /dev/null &
+    launch=(python -m sglang.launch_server "${server_args[@]}")
+    if [[ "${NSYS:-0}" == 1 ]]; then
+        # Only the /start_profile(CUDA_PROFILER) window is captured; startup and
+        # DeepGEMM JIT stay out of the report. No CPU/Python sampling.
+        NSYS_OUT="${NSYS_OUT:-/tmp/nsys-${arm}-rank${NODE_RANK}}"
+        command -v nsys >/dev/null || fail 'NSYS=1 requires nsys in PATH'
+        launch=(nsys profile --trace=cuda,nvtx
+                --capture-range=cudaProfilerApi --capture-range-end=stop
+                --sample=none --cpuctxsw=none --python-sampling=false
+                --output="$NSYS_OUT" --force-overwrite=true
+                "${launch[@]}")
+        printf '[start] nsys bounded output=%s.nsys-rep\n' "$NSYS_OUT"
+    fi
+    setsid "${launch[@]}" > "$LOG" 2>&1 < /dev/null &
     leader=$!
     printf '%s\n' "$leader" >| "$PIDFILE"
     printf '[start] launched pgid=%s pidfile=%s log=%s\n' "$leader" "$PIDFILE" "$LOG"

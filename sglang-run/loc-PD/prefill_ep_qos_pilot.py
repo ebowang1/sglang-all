@@ -429,12 +429,14 @@ def run(a, report, waves):
     if a.profile_dir:
         # T3: capture only the four measured requests, after eviction has drained.
         # Never use profile_by_stage here; it needs num_steps and would stop early.
+        # In nsys mode only cudaProfilerStart/Stop is triggered: no Kineto files.
         post_text(a, "/start_profile", {
             "output_dir": a.profile_dir,
-            "activities": ["CPU", "GPU"],
+            "activities": ["CUDA_PROFILER"] if a.nsys else ["CPU", "GPU"],
             "profile_prefix": f"{a.arm}-r{a.round}-len{a.input_len}",
         }, timeout=120)
-        report["profile"] = {"output_dir": a.profile_dir, "started": True, "stopped": False}
+        report["profile"] = {"output_dir": a.profile_dir, "started": True, "stopped": False,
+                             "mode": "nsys" if a.nsys else "kineto"}
     try:
         _run_waves(a, report, waves, cfg)
     finally:
@@ -484,6 +486,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=600, help="单请求 socket 超时 / 流事件时限（秒）")
     parser.add_argument("--barrier-timeout", type=int, default=60, help="每个排空屏障时限（秒）")
     parser.add_argument("--profile-dir", help="T3：仅对正式波次采集 CPU/GPU profile 到该目录（两机各看自己的目录）；默认关闭，避免污染 TTFT")
+    parser.add_argument("--nsys", action="store_true", help="与 --profile-dir 联用：仅触发 cudaProfilerStart/Stop，配合 NSYS=1 启动，避免 Kineto 大文件")
     a = parser.parse_args(argv)
     if a.run:
         if any(x is None for x in (a.arm, a.seed, a.input_len, a.base_url, a.output)):
