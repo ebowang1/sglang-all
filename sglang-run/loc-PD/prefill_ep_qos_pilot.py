@@ -78,6 +78,12 @@ def workload(a):
             "requests_per_dp": a.requests_per_dp,
             "cache_source": a.cache_source,
             "ranks": list(RANKS), "sampling_params": SAMPLING, "requests": manifest}
+    if a.rolling:
+        spec["rolling"] = {
+            "request_stagger_ms": a.request_stagger_ms,
+            "dp_offsets_ms": a.dp_offsets_ms,
+            "max_inflight": a.max_inflight,
+        }
     return waves, spec
 
 
@@ -628,6 +634,37 @@ def run(a, report, waves):
                 report["profile"]["stopped"] = True
 
 
+def run_rolling_wave(a, spec, wave, rows, workers):
+    """Run cold requests with per-DP offsets and bounded rolling concurrency."""
+    jobs_by_rank = {
+        r: list(zip(wave, rows))[i * a.requests_per_dp:(i + 1) * a.requests_per_dp]
+        for i, r in enumerate(RANKS)
+    }
+
+    def schedule(rank):
+        pending = []
+        first = time.perf_counter() + a.dp_offsets_ms[rank] / 1000
+        for index, (job, row) in enumerate(jobs_by_rank[rank]):
+            target = first + index * a.request_stagger_ms / 1000
+            row.update(scheduled_start_monotonic_s=target,
+                       rolling_index=index,
+                       dp_offset_ms=a.dp_offsets_ms[rank],
+                       request_stagger_ms=a.request_stagger_ms)
+            if len(pending) >= a.max_inflight:
+                pending.pop(0).result()
+            remaining = target - time.perf_counter()
+            if remaining > 0:
+                time.sleep(remaining)
+            # A one-party barrier is only an immediate-release adapter for send_one.
+            pending.append(workers.submit(send_one, a, spec, job, row,
+                                          threading.Barrier(1)))
+        for future in pending:
+            future.result()
+
+    with ThreadPoolExecutor(max_workers=len(RANKS)) as orchestrators:
+        list(orchestrators.map(schedule, RANKS))
+
+
 def _run_waves(a, report, waves, cfg):
     spec = report["workload"]
     cursor = 0
@@ -638,10 +675,13 @@ def _run_waves(a, report, waves, cfg):
             cursor += count
             if wi == len(waves) - 1 and a.profile_dir:
                 start_profile(a, report)
-            gate = threading.Barrier(count)
-            futures = [workers.submit(send_one, a, spec, job, row, gate) for job, row in zip(wave, rows)]
-            for f in futures:
-                f.result()
+            if wi == len(waves) - 1 and a.rolling:
+                run_rolling_wave(a, spec, wave, rows, workers)
+            else:
+                gate = threading.Barrier(count)
+                futures = [workers.submit(send_one, a, spec, job, row, gate) for job, row in zip(wave, rows)]
+                for f in futures:
+                    f.result()
             if wi == len(waves) - 1:
                 ok = sum(row["status"] == "passed" for row in rows)
                 starts = [row["start_monotonic_s"] for row in rows if "start_monotonic_s" in row]
@@ -669,6 +709,10 @@ def main(argv=None):
     parser.add_argument("--seed", type=int)
     parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
     parser.add_argument("--requests-per-dp", type=int, default=1, help="每个 DP 的独立并发会话数；用于跨请求重叠对照")
+    parser.add_argument("--rolling", action="store_true", help="正式波次改为滚动错峰，限制在途请求；fill/eviction 仍按原波次")
+    parser.add_argument("--request-stagger-ms", type=int, default=500, help="rolling：同一 DP 相邻请求的计划到达间隔")
+    parser.add_argument("--dp-offsets-ms", default="0,167,333,500", help="rolling：DP0～3 初始偏移，逗号分隔的四个非负整数")
+    parser.add_argument("--max-inflight", type=int, default=2, help="rolling：每个 DP 最多同时在途请求数")
     parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960, 184320, 197120))
     parser.add_argument("--prefix-len", type=int, help="覆盖默认 95% 的历史前缀长度；必须为 64 的倍数，用于 98% 等对照")
     parser.add_argument("--evict-count", type=int, default=4, help="每个 DP 的驱逐请求数")
@@ -695,6 +739,15 @@ def main(argv=None):
             parser.error("rdma/both arms currently require --cache-source storage")
     a.seed = 1 if a.seed is None else a.seed
     a.input_len = a.input_len or 20480
+    try:
+        a.dp_offsets_ms = [int(item.strip()) for item in a.dp_offsets_ms.split(",")]
+    except ValueError:
+        parser.error("--dp-offsets-ms must contain four non-negative integers")
+    if len(a.dp_offsets_ms) != len(RANKS) or any(x < 0 for x in a.dp_offsets_ms):
+        parser.error("--dp-offsets-ms must contain four non-negative integers")
+    if a.rolling and (a.requests_per_dp < 2 or a.request_stagger_ms <= 0
+                      or not 1 <= a.max_inflight <= a.requests_per_dp):
+        parser.error("rolling requires requests-per-dp>=2, request-stagger-ms>0 and 1<=max-inflight<=requests-per-dp")
     if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 < a.evict_count <= 64 and
             64 <= a.evict_len <= 131072 and a.evict_len % PAGE == 0 and 0 <= a.token_base <= 2**30 and
             a.timeout > 0 and a.barrier_timeout > 0 and 1 <= a.requests_per_dp <= 8):
