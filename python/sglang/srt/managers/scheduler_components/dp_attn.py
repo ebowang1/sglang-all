@@ -293,7 +293,12 @@ class SchedulerDPAttnAdapter:
             require_mlp_tp_gather=require_mlp_tp_gather(self.server_args),
             disable_overlap_schedule=self.server_args.disable_overlap_schedule,
             offload_tags=self.offload_tags,
-            enable_prefill_ep_qos=self.server_args.enable_prefill_ep_qos,
+            # RDMA-only needs the same global pure-Prefill proof even when
+            # SM copies are disabled; otherwise its EP signal scope stays empty.
+            enable_prefill_ep_qos=(
+                self.server_args.enable_prefill_ep_qos
+                or self.server_args.enable_hicache_l3_rdma_qos
+            ),
         )
 
     def maybe_prepare_mlp_sync_batch(

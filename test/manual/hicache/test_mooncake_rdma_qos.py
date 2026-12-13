@@ -386,5 +386,41 @@ class TestServerArgsDeclaration(unittest.TestCase):
         self.assertEqual(actions, {"action": "store_true"})
 
 
+class TestDpAttentionL3Window(unittest.TestCase):
+    def test_l3_only_also_collects_global_pure_prefill_evidence(self):
+        tree = ast.parse(
+            (_ROOT / "python/sglang/srt/managers/scheduler_components/dp_attn.py")
+            .read_text(encoding="utf-8")
+        )
+        sync_call = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "prepare_mlp_sync_batch_raw"
+        )
+        keyword = next(
+            item for item in sync_call.keywords if item.arg == "enable_prefill_ep_qos"
+        )
+        expression = ast.fix_missing_locations(ast.Expression(keyword.value))
+        for sm_enabled, l3_enabled, expected in (
+            (False, False, False),
+            (True, False, True),
+            (False, True, True),
+            (True, True, True),
+        ):
+            with self.subTest(sm_enabled=sm_enabled, l3_enabled=l3_enabled):
+                scope = {
+                    "self": SimpleNamespace(
+                        server_args=SimpleNamespace(
+                            enable_prefill_ep_qos=sm_enabled,
+                            enable_hicache_l3_rdma_qos=l3_enabled,
+                        )
+                    )
+                }
+                actual = eval(compile(expression, "<dp-attn-qos>", "eval"), scope)
+                self.assertIs(actual, expected)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
