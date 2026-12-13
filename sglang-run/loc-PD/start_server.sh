@@ -5,10 +5,15 @@
 set -euo pipefail
 
 fail() { printf '[start] %s\n' "$*" >&2; exit 2; }
-NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|uniq]}"
+NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|uniq|rdma|both]}"
 [[ $# -le 2 && "$NODE_RANK" =~ ^[01]$ ]] || fail 'expected node-rank 0 or 1 and optional experiment arm'
 arm="${2:-}"
-case "$arm" in ''|default|uniq|hnd) ;; *) fail 'arm must be default, uniq or hnd';; esac
+case "$arm" in ''|default|uniq|hnd|rdma|both) ;; *) fail 'arm must be default, uniq, hnd, rdma or both';; esac
+cache_source="${CACHE_SOURCE:-host}"
+case "$cache_source" in host|storage) ;; *) fail 'CACHE_SOURCE must be host or storage';; esac
+if [[ "$arm" == rdma || "$arm" == both ]]; then
+    [[ "$cache_source" == storage ]] || fail "$arm requires CACHE_SOURCE=storage"
+fi
 [[ -z "$arm" || -n "${HEAD_ADDR:-}" ]] || fail 'set HEAD_ADDR explicitly and identically on both pilot nodes'
 HEAD_ADDR="${HEAD_ADDR:-29.209.104.16}"
 MODEL="${MODEL:-/data/models/GLM-5-FP8}"
@@ -31,6 +36,8 @@ if [[ -n "$arm" ]]; then
                   --hicache-mem-layout layer_first --hicache-write-policy write_through)
     case "$arm" in
         uniq) server_args+=(--enable-prefill-ep-qos);;
+        rdma) server_args+=(--enable-hicache-l3-rdma-qos);;
+        both) server_args+=(--enable-prefill-ep-qos --enable-hicache-l3-rdma-qos);;
         hnd)  server_args+=(--hicache-nic-h2d
                             --hicache-nic-num-qps "${NIC_QPS:-64}"
                             --hicache-nic-max-fetch "${NIC_MAX_FETCH:-8192}")
@@ -41,6 +48,44 @@ if [[ -n "$arm" ]]; then
                   server_args+=(--hicache-nic-device "$NIC_DEVICE")
               fi;;
     esac
+fi
+if [[ "$cache_source" == storage ]]; then
+    [[ -n "$arm" ]] || fail 'storage mode requires an explicit arm'
+    : "${MOONCAKE_MASTER:?set MOONCAKE_MASTER to host:port}"
+    if [[ "$arm" == rdma || "$arm" == both ]]; then
+        : "${RDMA_QOS_TARGETS:?set comma-separated TransferEngine agents}"
+    fi
+    export MOONCAKE_PROTOCOL="${MOONCAKE_PROTOCOL:-rdma}"
+    PYTHON_BIN="${PYTHON_BIN:-python3}"
+    extra_config=$("$PYTHON_BIN" - "$NODE_RANK" <<'PY'
+import json
+import os
+import sys
+
+cfg = {
+    "master_server_address": os.environ["MOONCAKE_MASTER"],
+    "local_hostname": os.environ.get("MOONCAKE_LOCAL_HOSTNAME", "glm5-rank" + sys.argv[1]),
+    "metadata_server": os.environ.get("MOONCAKE_METADATA_SERVER", "P2PHANDSHAKE"),
+    "global_segment_size": os.environ.get("MOONCAKE_GLOBAL_SEGMENT_SIZE", "0"),
+    "protocol": os.environ.get("MOONCAKE_PROTOCOL", "rdma"),
+    "device_name": os.environ.get("MOONCAKE_DEVICE_NAME", ""),
+    "master_metrics_port": int(os.environ.get("MOONCAKE_MASTER_METRICS_PORT", "9003")),
+    "check_server": os.environ.get("MOONCAKE_CHECK_SERVER", "true").lower() == "true",
+}
+targets = [item.strip() for item in os.environ.get("RDMA_QOS_TARGETS", "").split(",") if item.strip()]
+if targets:
+    cfg["rdma_qos_targets"] = targets
+    cfg["rdma_qos_local_dev"] = os.environ.get("RDMA_QOS_LOCAL_DEV", "cpu:0")
+    cfg["rdma_qos_remote_dev"] = os.environ.get("RDMA_QOS_REMOTE_DEV", "cpu:0")
+print(json.dumps(cfg, separators=(",", ":")))
+PY
+    )
+    server_args+=(--hicache-storage-backend mooncake
+                  --hicache-storage-prefetch-policy "${HICACHE_STORAGE_PREFETCH_POLICY:-wait_complete}"
+                  --hicache-storage-backend-extra-config "$extra_config")
+    if [[ -n "${MOONCAKE_DEVICE_NAME:-}" ]]; then
+        server_args+=(--mooncake-ib-device "$MOONCAKE_DEVICE_NAME")
+    fi
 fi
 if [[ ${PRINT_ONLY:-0} == 1 ]]; then
     # Safe offline inspection: does not load CUDA, start processes, or create logs.
