@@ -101,6 +101,152 @@ def server_info(a, timeout=None):
     return get_json(a, "/get_server_info", timeout=timeout)
 
 
+MASTER_GAUGE_KEYS = (
+    "master_key_count",
+    "master_evicted_key_count",
+    "master_allocated_bytes",
+    "master_total_capacity_bytes",
+)
+MASTER_REQUEST_KEYS = (
+    "master_put_start_requests_total",
+    "master_put_end_requests_total",
+    "master_put_revoke_requests_total",
+    "master_get_replica_list_requests_total",
+    "master_exist_key_requests_total",
+    "master_batch_exist_key_requests_total",
+    "master_batch_exist_key_items_total",
+    "master_batch_get_replica_list_requests_total",
+    "master_batch_get_replica_list_items_total",
+    "master_batch_put_start_requests_total",
+    "master_batch_put_start_items_total",
+    "master_batch_put_end_requests_total",
+    "master_batch_put_end_items_total",
+    "master_batch_put_revoke_requests_total",
+)
+MASTER_FAILURE_KEYS = (
+    "master_put_start_failures_total",
+    "master_put_start_alloc_failures_total",
+    "master_put_end_failures_total",
+    "master_put_revoke_failures_total",
+    "master_get_replica_list_failures_total",
+    "master_exist_key_failures_total",
+    "master_batch_exist_key_failures_total",
+    "master_batch_exist_key_partial_successes_total",
+    "master_batch_exist_key_failed_items_total",
+    "master_batch_get_replica_list_failures_total",
+    "master_batch_get_replica_list_partial_successes_total",
+    "master_batch_get_replica_list_failed_items_total",
+    "master_batch_put_start_failures_total",
+    "master_batch_put_start_partial_successes_total",
+    "master_batch_put_start_failed_items_total",
+    "master_batch_put_end_failures_total",
+    "master_batch_put_end_partial_successes_total",
+    "master_batch_put_end_failed_items_total",
+    "master_batch_put_revoke_failures_total",
+)
+MASTER_VALUE_KEYS = MASTER_GAUGE_KEYS + MASTER_REQUEST_KEYS + MASTER_FAILURE_KEYS
+SEGMENT_METRIC_RE = re.compile(
+    r'^(segment_(?:allocated|total_capacity)_bytes)\{segment="([^"]+)"\}\s+(\d+)\s*$'
+)
+
+
+def init_master_metrics(raw, a, report):
+    if a.cache_source != "storage":
+        return
+    extra = raw.get("hicache_storage_backend_extra_config")
+    if isinstance(extra, str):
+        extra = json.loads(extra)
+    require(isinstance(extra, dict), "missing Mooncake storage extra_config")
+    address = extra.get("master_server_address")
+    port = extra.get("master_metrics_port")
+    require(isinstance(address, str) and address and "://" not in address,
+            "invalid Mooncake master_server_address")
+    require(positive_int(port) and port <= 65535, "invalid Mooncake master_metrics_port")
+    master = urlsplit("http://" + address)
+    require(master.hostname is not None and master.port is not None
+            and master.username is None and master.password is None
+            and master.path in ("", "/") and not master.query and not master.fragment,
+            "Mooncake master address must be host:port without credentials/path")
+    host = f"[{master.hostname}]" if ":" in master.hostname else master.hostname
+    report["storage_master"] = {
+        "metrics_url": f"http://{host}:{port}/metrics",
+        "snapshots": [],
+    }
+
+
+def parse_master_metrics(text):
+    values, segments = {}, {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = SEGMENT_METRIC_RE.fullmatch(line)
+        if match:
+            name, segment, value = match.groups()
+            segments.setdefault(segment, {})[name] = int(value)
+            continue
+        name, separator, value = line.partition(" ")
+        if separator and name in MASTER_VALUE_KEYS:
+            require(re.fullmatch(r"-?\d+", value.strip()) is not None,
+                    f"non-integer Mooncake metric {name}: {value!r}")
+            values[name] = int(value)
+    missing = [name for name in MASTER_VALUE_KEYS if name not in values]
+    require(not missing, f"Mooncake metrics missing required counters: {missing}")
+    require(segments and all(len(item) == 2 for item in segments.values()),
+            "Mooncake metrics missing segment allocated/total bytes")
+    return values, segments
+
+
+def master_snapshot(a, report, phase, *, drained=False):
+    state = report.get("storage_master")
+    if state is None:
+        return None
+    with urlopen(state["metrics_url"], timeout=min(a.timeout, 15)) as response:
+        text = response.read().decode("utf-8", errors="strict")
+    values, segments = parse_master_metrics(text)
+    failures = {name: values[name] for name in MASTER_FAILURE_KEYS if values[name]}
+    require(not failures, f"{phase}: Mooncake master operation failures: {failures}")
+    if drained:
+        for prefix in ("master_put", "master_batch_put"):
+            require(values[f"{prefix}_start_requests_total"] == values[f"{prefix}_end_requests_total"],
+                    f"{phase}: {prefix} request start/end not drained")
+        require(values["master_batch_put_start_items_total"]
+                == values["master_batch_put_end_items_total"],
+                f"{phase}: batch PUT item start/end not drained")
+    snapshot = {
+        "phase": phase,
+        "monotonic_s": time.perf_counter(),
+        "metrics": values,
+        "segments": segments,
+    }
+    state["snapshots"].append(snapshot)
+    return snapshot
+
+
+def validate_fill_put(report):
+    state = report.get("storage_master")
+    if state is None:
+        return
+    snapshots = state["snapshots"]
+    before = next(item for item in snapshots if item["phase"] == "preflight")
+    after = snapshots[-1]
+    require(after["phase"] == "fill", "fill PUT validation requires a fill snapshot")
+    keys = (
+        "master_key_count",
+        "master_evicted_key_count",
+        "master_allocated_bytes",
+        "master_batch_put_start_requests_total",
+        "master_batch_put_end_requests_total",
+        "master_batch_put_start_items_total",
+        "master_batch_put_end_items_total",
+    )
+    delta = {name: after["metrics"][name] - before["metrics"][name] for name in keys}
+    state["fill_put_delta"] = delta
+    require(delta["master_batch_put_end_requests_total"] > 0
+            and delta["master_batch_put_end_items_total"] > 0,
+            f"fill produced no new completed Mooncake batch PUT: {delta}")
+
+
 FIXED = {"dp_size": 4, "tp_size": 16, "ep_size": 16, "nnodes": 2, "pp_size": 1,
          "device": "cuda", "enable_dp_attention": True, "moe_a2a_backend": "deepep",
          "attention_backend": "dsa", "enable_torch_compile": False, "enable_mixed_chunk": False,
@@ -254,7 +400,9 @@ def inspect_server(raw, a):
 
 
 def admit(a, report):
-    cfg, rows = inspect_server(server_info(a), a)
+    raw = server_info(a)
+    cfg, rows = inspect_server(raw, a)
+    init_master_metrics(raw, a, report)
     report["server"] = cfg  # allowlisted, never save raw server_info (can contain secrets)
     p = report["workload"]["P"]
     require(positive_int(cfg["max_req_input_len"]) and max(a.input_len, a.evict_len) < cfg["max_req_input_len"],
@@ -468,6 +616,7 @@ def start_profile(a, report):
 def run(a, report, waves):
     cfg = admit(a, report)
     barrier(a, cfg, report, "preflight")
+    master_snapshot(a, report, "preflight", drained=True)
     try:
         _run_waves(a, report, waves, cfg)
     finally:
@@ -499,10 +648,14 @@ def _run_waves(a, report, waves, cfg):
                 window = max(row["end_monotonic_s"] for row in rows) - min(starts) if starts else None
                 report["wave"] = {"attempted": count, "passed": ok, "window_s": window,
                                   "window_service_rate_req_s": count / window if ok == count and window else None}
+            drained = wi in (0, len(waves) - 2)
+            if drained:
+                barrier(a, cfg, report, wave[0][0])
+            master_snapshot(a, report, wave[0][0], drained=drained)
+            if wi == 0:
+                validate_fill_put(report)
             require(all(row["status"] == "passed" for row in rows),
                     "; ".join(f"{row['phase']}:DP{row['routed_dp_rank']} {row['error']}" for row in rows if row["error"]))
-            if wi in (0, len(waves) - 2):
-                barrier(a, cfg, report, wave[0][0])
     assert cursor == len(report["requests"])
 
 
