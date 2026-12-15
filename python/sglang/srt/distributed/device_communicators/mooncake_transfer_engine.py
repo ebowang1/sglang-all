@@ -117,6 +117,7 @@ class MooncakeTransferEngine:
         self.engine = TransferEngine()
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
+        self.pd_credit_gate = None
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
         # in which case RDMA HCA selection is irrelevant; pass empty device.
         if os.environ.get("MC_FORCE_TCP") == "1":
@@ -212,9 +213,14 @@ class MooncakeTransferEngine:
     ) -> int:
         """Synchronously transfer data to the specified address."""
         try:
-            ret = self.engine.transfer_sync_write(
-                session_id, buffer, peer_buffer_address, length
-            )
+            if self.pd_credit_gate is not None:
+                ret = self.pd_credit_gate.transfer_sync_write(
+                    self.engine, session_id, buffer, peer_buffer_address, length
+                )
+            else:
+                ret = self.engine.transfer_sync_write(
+                    session_id, buffer, peer_buffer_address, length
+                )
         except Exception:
             ret = -1
 
@@ -237,9 +243,14 @@ class MooncakeTransferEngine:
     ) -> int:
         """Synchronously transfer data to the specified addresses in batches."""
         try:
-            ret = self.engine.batch_transfer_sync_write(
-                session_id, buffers, peer_buffer_addresses, lengths
-            )
+            if self.pd_credit_gate is not None:
+                ret = self.pd_credit_gate.batch_transfer_sync_write(
+                    self.engine, session_id, buffers, peer_buffer_addresses, lengths
+                )
+            else:
+                ret = self.engine.batch_transfer_sync_write(
+                    session_id, buffers, peer_buffer_addresses, lengths
+                )
         except Exception:
             ret = -1
             if not hasattr(self.engine, "batch_transfer_sync_write"):
@@ -258,6 +269,9 @@ class MooncakeTransferEngine:
                 peer_buffer_addresses,
             )
         return ret
+
+    def set_pd_credit_gate(self, gate):
+        self.pd_credit_gate = gate
 
     def get_session_id(self):
         return self.session_id
