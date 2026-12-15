@@ -359,7 +359,7 @@ if [ -n "${KV_DTYPE}" ]; then
     echo "[start] kv-cache-dtype=${KV_DTYPE}"
 fi
 
-nohup python -m sglang.launch_server \
+launch=(python -m sglang.launch_server \
     --model-path "${MODEL}" \
     --trust-remote-code \
     --tp 16 --dp 4 --enable-dp-attention \
@@ -382,7 +382,13 @@ nohup python -m sglang.launch_server \
     --enable-request-time-stats-logging \
     --max-running-requests 128 \
     --host 0.0.0.0 --port "${PORT}" \
-    > "${LOG}" 2>&1 &
+)
+
+if [ "${FOREGROUND:-0}" = "1" ]; then
+    exec "${launch[@]}" > "${LOG}" 2>&1
+else
+    nohup "${launch[@]}" > "${LOG}" 2>&1 &
+fi
 
 echo "[start] launched, pid=$!  tail -f ${LOG}"
 echo "[start] 成功标志: 'The server is fired up and ready to roll!'"
