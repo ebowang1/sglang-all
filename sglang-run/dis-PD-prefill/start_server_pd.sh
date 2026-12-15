@@ -252,6 +252,20 @@ EXTRA_ARGS=()
 if [ "${ROLE}" = "prefill" ]; then
     EXTRA_ARGS=(--chunked-prefill-size "${CHUNKED_PREFILL:-4096}")
 fi
+case "${PD_RDMA_QOS:-off}" in
+    on)
+        if [ "${ROLE}" != "prefill" ]; then
+            echo "[err] PD_RDMA_QOS=on is only valid for prefill"
+            exit 1
+        fi
+        EXTRA_ARGS+=(--enable-pd-rdma-qos --cuda-graph-backend-prefill disabled)
+        ;;
+    off) ;;
+    *)
+        echo "[err] PD_RDMA_QOS must be on or off"
+        exit 1
+        ;;
+esac
 
 # --- 调试：跳过 warmup ---
 WARMUP_ARGS=()

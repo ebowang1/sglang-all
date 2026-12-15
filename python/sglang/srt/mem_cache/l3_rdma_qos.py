@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import atexit
 import logging
-from threading import Lock
+from threading import RLock
 
 logger = logging.getLogger(__name__)
 _engines = {}
-_lock = Lock()
+_rule_groups = {}
+_lock = RLock()
 
 
 def validate_config(args) -> None:
@@ -83,35 +84,64 @@ def register_engine(
             "Mooncake L3 RDMA QoS requires storage extra_config.rdma_qos_targets"
         )
     rules = [(local_dev, target, remote_dev, direction) for target in targets]
-    register_engine_rules(shared_engine, rules)
+    register_engine_rules_for_owner(shared_engine, "l3", rules)
 
 
-def register_engine_rules(shared_engine, rules):
-    """Register independent target/media/direction rules on one shared watcher."""
+def _replace_rule_groups(shared_engine, groups):
     from sglang.srt.mem_cache.prefill_ep_qos import registered_signal
 
     gpu_id = shared_engine.gpu_id
     signal = registered_signal(gpu_id)
     if signal is None:
         raise RuntimeError(f"No Prefill EP QoS signal initialized for GPU {gpu_id}")
-    rules = _normalize_rules(rules)
     engine = shared_engine.engine
-    rc = engine.register_pause_rules(signal.host_address, rules)
-    if rc != 0:
-        raise RuntimeError(f"Failed to register Mooncake RDMA watcher: rc={rc}")
     with _lock:
-        previous = _engines.pop(gpu_id, None)
+        merged = []
+        seen = set()
+        for rules in groups.values():
+            for rule in rules:
+                if rule not in seen:
+                    seen.add(rule)
+                    merged.append(rule)
+        if not merged:
+            previous = _engines.pop(gpu_id, None)
+            _rule_groups.pop(gpu_id, None)
+            if previous is not None:
+                previous.engine.unregister_pause_signal()
+            return
+        rc = engine.register_pause_rules(signal.host_address, merged)
+        if rc != 0:
+            raise RuntimeError(f"Failed to register Mooncake RDMA watcher: rc={rc}")
+        previous = _engines.get(gpu_id)
         # register_pause_rules() already replaces the watcher on this C++
         # engine. Unregistering the same Python wrapper here would tear down
         # the newly registered watcher and leave _engines with an inactive one.
         if previous is not None and previous.engine is not engine:
             previous.engine.unregister_pause_signal()
         _engines[gpu_id] = shared_engine
+        _rule_groups[gpu_id] = groups
     logger.info(
         "Mooncake RDMA QoS watcher registered: gpu=%s rules=%s",
         gpu_id,
-        rules,
+        merged,
     )
+
+
+def register_engine_rules(shared_engine, rules):
+    """Replace all watcher rules with one explicit rule list."""
+    _replace_rule_groups(shared_engine, {"default": _normalize_rules(rules)})
+
+
+def register_engine_rules_for_owner(shared_engine, owner, rules):
+    """Merge one owner's rules without overwriting other owners' rules."""
+    gpu_id = shared_engine.gpu_id
+    with _lock:
+        groups = dict(_rule_groups.get(gpu_id, {}))
+        if rules:
+            groups[owner] = _normalize_rules(rules)
+        else:
+            groups.pop(owner, None)
+        _replace_rule_groups(shared_engine, groups)
 
 
 def watcher_errors(gpu_id: int) -> int:
@@ -124,6 +154,7 @@ def _unregister_all() -> None:
     with _lock:
         engines = list(_engines.values())
         _engines.clear()
+        _rule_groups.clear()
     for engine in engines:
         try:
             engine.engine.unregister_pause_signal()

@@ -699,6 +699,7 @@ class ServerArgs:
     enable_hierarchical_cache: bool = False
     enable_prefill_ep_qos: bool = False
     enable_hicache_l3_rdma_qos: bool = False
+    enable_pd_rdma_qos: bool = False
     # NIC-detour HiCache H2D arm (HND); mutually exclusive with prefill EP QoS.
     hicache_nic_h2d: bool = False
     hicache_nic_max_fetch: int = 8192
@@ -1098,6 +1099,10 @@ class ServerArgs:
             from sglang.srt.mem_cache.l3_rdma_qos import validate_config as validate_l3
 
             validate_l3(self)
+        if self.enable_pd_rdma_qos:
+            from sglang.srt.mem_cache.pd_rdma_qos import validate_config as validate_pd
+
+            validate_pd(self)
         if self.hicache_nic_h2d:
             from sglang.srt.mem_cache.nic_h2d import validate_config as validate_nic
 
@@ -6553,6 +6558,13 @@ class ServerArgs:
             help="Require HiCache L3 Mooncake RDMA QoS to reuse a matching shared "
             "transfer engine and register Host buffers with an explicit location. "
             "Fail instead of falling back to a new engine or legacy registration.",
+        )
+        parser.add_argument(
+            "--enable-pd-rdma-qos",
+            action="store_true",
+            help="Pause Mooncake PD RDMA WRITE during eager Prefill DeepEP "
+            "normal Dispatch/Combine windows. Decode targets are learned from "
+            "PD registration messages.",
         )
         parser.add_argument(
             "--hicache-nic-h2d",

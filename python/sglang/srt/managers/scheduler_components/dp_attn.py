@@ -298,6 +298,7 @@ class SchedulerDPAttnAdapter:
             enable_prefill_ep_qos=(
                 self.server_args.enable_prefill_ep_qos
                 or self.server_args.enable_hicache_l3_rdma_qos
+                or self.server_args.enable_pd_rdma_qos
             ),
         )
 

@@ -566,8 +566,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if (
             server_args.enable_prefill_ep_qos
             or server_args.enable_hicache_l3_rdma_qos
+            or server_args.enable_pd_rdma_qos
         ) and not self.is_draft_worker:
-            # The same stream-ordered window can drive SM copies and RDMA READ.
+            # The same stream-ordered window can drive SM copies and RDMA.
             initialize_signal(self.device, self.gpu_id)
 
         # Initialize MooncakeTransferEngine
@@ -3289,6 +3290,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             not (
                 self.server_args.enable_prefill_ep_qos
                 or self.server_args.enable_hicache_l3_rdma_qos
+                or self.server_args.enable_pd_rdma_qos
             )
             or self.is_draft_worker
             or self.server_args.enable_two_batch_overlap

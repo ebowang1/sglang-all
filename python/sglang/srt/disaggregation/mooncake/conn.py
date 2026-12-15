@@ -123,8 +123,9 @@ class KVArgsRegisterInfo:
     # for mamba state different tp slice transfer
     dst_state_item_lens: List[List[int]]
     dst_state_dim_per_tensor: List[List[int]]
-    # Note: always put the staging field at the final (since the staging field is optional and contains multiple inputs)
+    # Staging fields precede optional trailing metadata such as dst_gpu_id.
     staging: Optional[StagingRegisterInfo] = None
+    dst_gpu_id: int = -1
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -145,8 +146,12 @@ class KVArgsRegisterInfo:
             dst_state_dim_per_tensor=(
                 unpack_int_lists(msg[11], "I") if len(msg) > 11 else []
             ),
-            # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 12),
+            dst_gpu_id=(
+                int(msg[14].decode("ascii"))
+                if len(msg) > 14 and msg[14]
+                else -1
+            ),
         )
 
 
@@ -1453,9 +1458,21 @@ class MooncakeKVManager(CommonKVManager):
                     continue
                 mooncake_session_id = waiting_req_bytes[3].decode("ascii")
                 if room == "None":
-                    self.decode_kv_args_table[mooncake_session_id] = (
-                        KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    )
+                    register_info = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                    self.decode_kv_args_table[mooncake_session_id] = register_info
+                    if self.server_args.enable_pd_rdma_qos:
+                        if register_info.dst_gpu_id < 0:
+                            raise RuntimeError(
+                                "PD RDMA QoS requires dst_gpu_id in the Decode "
+                                "registration message"
+                            )
+                        from sglang.srt.mem_cache.pd_rdma_qos import register_target
+
+                        register_target(
+                            self.engine,
+                            mooncake_session_id,
+                            f"cuda:{register_info.dst_gpu_id}",
+                        )
                     with self.session_lock:
                         if mooncake_session_id in self.failed_sessions:
                             self.failed_sessions.remove(mooncake_session_id)
@@ -1820,6 +1837,7 @@ class MooncakeKVReceiver(CommonKVReceiver):
                         packed_state_dim_per_tensor,
                         packed_staging_base_ptr,
                         staging_total_size_str,
+                        str(self.kv_mgr.kv_args.gpu_id).encode("ascii"),
                     ]
                 )
 

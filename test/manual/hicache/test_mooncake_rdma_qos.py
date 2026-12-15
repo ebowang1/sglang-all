@@ -386,6 +386,124 @@ class TestL3RdmaWatcherLifecycle(unittest.TestCase):
             )
         self.assertEqual(engine.register_calls, [])
 
+    def test_l3_and_pd_rule_groups_merge_and_clear(self):
+        engine = self.FakeEngine()
+        shared = self._shared_engine(engine)
+        self.l3.register_engine(shared, ["store-a:1234"])
+        self.l3.register_engine_rules_for_owner(
+            shared,
+            "pd",
+            [("cuda:0", "decode-a:2345", "cuda:0", "write")],
+        )
+        self.assertEqual(
+            engine.register_calls[-1][1],
+            [
+                ("cpu:0", "store-a:1234", "cpu:0", "read"),
+                ("cuda:0", "decode-a:2345", "cuda:0", "write"),
+            ],
+        )
+
+        self.l3.register_engine_rules_for_owner(shared, "pd", [])
+        self.assertEqual(
+            engine.register_calls[-1][1],
+            [("cpu:0", "store-a:1234", "cpu:0", "read")],
+        )
+        self.l3.register_engine_rules_for_owner(shared, "l3", [])
+        self.assertEqual(engine.unregister_calls, 1)
+        self.assertNotIn(0, self.l3._engines)
+
+    def _load_pd_module(self):
+        module_name = "_pd_rdma_qos_test"
+        spec = importlib.util.spec_from_file_location(
+            module_name, _ROOT / "python/sglang/srt/mem_cache/pd_rdma_qos.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        with patch.dict(
+            "sys.modules",
+            {
+                "sglang": types.ModuleType("sglang"),
+                "sglang.srt": types.ModuleType("sglang.srt"),
+                "sglang.srt.mem_cache": types.ModuleType("sglang.srt.mem_cache"),
+                "sglang.srt.mem_cache.l3_rdma_qos": self.l3,
+            },
+        ):
+            spec.loader.exec_module(module)
+        return module
+
+    def test_dynamic_pd_targets_accumulate_and_deduplicate(self):
+        with patch.dict(
+            "sys.modules",
+            {"sglang.srt.mem_cache.l3_rdma_qos": self.l3},
+        ):
+            pd = self._load_pd_module()
+            engine = self.FakeEngine()
+            shared = self._shared_engine(engine)
+            pd.register_target(shared, "decode-a:2345", "cuda:0")
+            pd.register_target(shared, "decode-b:3456", "cpu:1")
+            self.assertEqual(
+                engine.register_calls[-1][1],
+                [
+                    ("cuda:0", "decode-a:2345", "cuda:0", "write"),
+                    ("cuda:0", "decode-b:3456", "cpu:1", "write"),
+                ],
+            )
+            call_count = len(engine.register_calls)
+            pd.register_target(shared, "decode-a:2345", "cuda:0")
+            self.assertEqual(len(engine.register_calls), call_count)
+            pd.clear_targets(shared)
+            self.assertEqual(engine.unregister_calls, 1)
+
+    def test_pd_validate_config(self):
+        pd = self._load_pd_module()
+        pd.validate_config(SimpleNamespace(enable_pd_rdma_qos=False))
+        args = SimpleNamespace(
+            enable_pd_rdma_qos=True,
+            device="cuda",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            moe_a2a_backend="deepep",
+            deepep_mode="auto",
+            enable_pdmux=False,
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+            speculative_algorithm=None,
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend="disabled")
+            ),
+        )
+        pd.validate_config(args)
+        args.disaggregation_mode = "decode"
+        with self.assertRaisesRegex(ValueError, "disaggregation-mode prefill"):
+            pd.validate_config(args)
+
+    def test_decode_registration_gpu_id_is_backward_compatible(self):
+        tree = ast.parse(
+            (_ROOT / "python/sglang/srt/disaggregation/mooncake/conn.py")
+            .read_text(encoding="utf-8")
+        )
+        cls = next(
+            node for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "KVArgsRegisterInfo"
+        )
+        method = next(
+            node for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "from_zmq"
+        )
+        keyword = next(
+            keyword
+            for call in ast.walk(method)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "cls"
+            for keyword in call.keywords
+            if keyword.arg == "dst_gpu_id"
+        )
+        expression = ast.fix_missing_locations(ast.Expression(keyword.value))
+        for msg, expected in (([b""] * 14, -1), ([b""] * 14 + [b"3"], 3)):
+            actual = eval(compile(expression, "<decode-gpu-id>", "eval"), {"msg": msg})
+            self.assertEqual(actual, expected)
+
 
 class TestServerArgsDeclaration(unittest.TestCase):
     def test_l3_rdma_qos_field_and_cli_flag_are_declared_without_imports(self):
@@ -421,6 +539,18 @@ class TestServerArgsDeclaration(unittest.TestCase):
             if keyword.arg == "action" and isinstance(keyword.value, ast.Constant)
         }
         self.assertEqual(actions, {"action": "store_true"})
+        self.assertIs(fields["enable_pd_rdma_qos"].value, False)
+        pd_cli_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "--enable-pd-rdma-qos"
+        ]
+        self.assertEqual(len(pd_cli_calls), 1)
 
 
 class TestDpAttentionL3Window(unittest.TestCase):
@@ -440,18 +570,23 @@ class TestDpAttentionL3Window(unittest.TestCase):
             item for item in sync_call.keywords if item.arg == "enable_prefill_ep_qos"
         )
         expression = ast.fix_missing_locations(ast.Expression(keyword.value))
-        for sm_enabled, l3_enabled, expected in (
-            (False, False, False),
-            (True, False, True),
-            (False, True, True),
-            (True, True, True),
+        for sm_enabled, l3_enabled, pd_enabled, expected in (
+            (False, False, False, False),
+            (True, False, False, True),
+            (False, True, False, True),
+            (True, True, False, True),
+            (False, False, True, True),
+            (True, False, True, True),
+            (False, True, True, True),
+            (True, True, True, True),
         ):
-            with self.subTest(sm_enabled=sm_enabled, l3_enabled=l3_enabled):
+            with self.subTest(sm_enabled=sm_enabled, l3_enabled=l3_enabled, pd_enabled=pd_enabled):
                 scope = {
                     "self": SimpleNamespace(
                         server_args=SimpleNamespace(
                             enable_prefill_ep_qos=sm_enabled,
                             enable_hicache_l3_rdma_qos=l3_enabled,
+                            enable_pd_rdma_qos=pd_enabled,
                         )
                     )
                 }
