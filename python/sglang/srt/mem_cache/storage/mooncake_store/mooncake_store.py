@@ -527,6 +527,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     qos_config.get("rdma_qos_targets"),
                     local_dev=qos_config.get("rdma_qos_local_dev", "cpu:0"),
                     remote_dev=qos_config.get("rdma_qos_remote_dev", "cpu:0"),
+                    direction=qos_config.get("rdma_qos_direction", "read"),
                 )
 
             self.enable_storage_metrics = False

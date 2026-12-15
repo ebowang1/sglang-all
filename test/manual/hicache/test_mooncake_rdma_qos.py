@@ -223,6 +223,19 @@ class TestMooncakeRdmaQos(unittest.TestCase):
         self.assertIs(args[0], self.shared_engine)
         self.assertEqual(args[1], targets)
         self.assertEqual(kwargs["local_dev"], "cpu:0")
+        self.assertEqual(kwargs["remote_dev"], "cpu:0")
+        self.assertEqual(kwargs["direction"], "read")
+
+    def test_qos_forwards_all_direction(self):
+        self.server_args.enable_hicache_l3_rdma_qos = True
+        self._make_store(
+            extra_config={
+                "rdma_qos_targets": ["store-a:1234"],
+                "rdma_qos_direction": "all",
+            }
+        )
+        _, kwargs = self.registered_engine
+        self.assertEqual(kwargs["direction"], "all")
 
     def test_host_buffer_registration_passes_explicit_cpu_location(self):
         base = self.mc.MooncakeBaseStore()
@@ -285,7 +298,7 @@ class TestL3RdmaWatcherLifecycle(unittest.TestCase):
                 self.register_calls = []
                 self.unregister_calls = 0
 
-            def register_pause_signal(self, *args):
+            def register_pause_rules(self, *args):
                 self.register_calls.append(args)
                 self.active = True
                 return 0
@@ -333,7 +346,10 @@ class TestL3RdmaWatcherLifecycle(unittest.TestCase):
         self.assertEqual(engine.unregister_calls, 0)
         self.assertTrue(engine.active)
         self.assertEqual(len(engine.register_calls), 2)
-        self.assertEqual(engine.register_calls[-1][2], ["store-b:1234"])
+        self.assertEqual(
+            engine.register_calls[-1][1],
+            [("cpu:0", "store-b:1234", "cpu:0", "read")],
+        )
         self.assertIs(self.l3._engines[0], shared)
 
     def test_replacing_engine_unregisters_only_the_old_watcher(self):
@@ -348,6 +364,27 @@ class TestL3RdmaWatcherLifecycle(unittest.TestCase):
         self.assertEqual(new_engine.unregister_calls, 0)
         self.assertTrue(new_engine.active)
         self.assertIs(self.l3._engines[0], new_shared)
+
+    def test_mixed_rules_keep_target_media_and_direction(self):
+        engine = self.FakeEngine()
+        rules = [
+            ("cpu:0", "store-a:1234", "cpu:1", "all"),
+            ("cuda:0", "decode-a:2345", "cuda:0", "write"),
+        ]
+        self.l3.register_engine_rules(self._shared_engine(engine), rules)
+
+        self.assertEqual(engine.register_calls, [(1000, rules)])
+        self.assertTrue(engine.active)
+
+    def test_invalid_direction_is_rejected_before_registration(self):
+        engine = self.FakeEngine()
+        with self.assertRaisesRegex(ValueError, "read, write, or all"):
+            self.l3.register_engine(
+                self._shared_engine(engine),
+                ["store-a:1234"],
+                direction="invalid",
+            )
+        self.assertEqual(engine.register_calls, [])
 
 
 class TestServerArgsDeclaration(unittest.TestCase):

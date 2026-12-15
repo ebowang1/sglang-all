@@ -64,6 +64,11 @@ if [[ "$cache_source" == storage ]]; then
     : "${MOONCAKE_MASTER:?set MOONCAKE_MASTER to host:port}"
     if [[ "$arm" == rdma || "$arm" == both ]]; then
         : "${RDMA_QOS_TARGETS:?set comma-separated TransferEngine agents}"
+        export RDMA_QOS_DIRECTION="${RDMA_QOS_DIRECTION:-read}"
+        case "$RDMA_QOS_DIRECTION" in
+            read|write|all) ;;
+            *) fail 'RDMA_QOS_DIRECTION must be read, write or all';;
+        esac
     fi
     export MOONCAKE_PROTOCOL="${MOONCAKE_PROTOCOL:-rdma}"
     PYTHON_BIN="${PYTHON_BIN:-python3}"
@@ -87,6 +92,7 @@ if targets:
     cfg["rdma_qos_targets"] = targets
     cfg["rdma_qos_local_dev"] = os.environ.get("RDMA_QOS_LOCAL_DEV", "cpu:0")
     cfg["rdma_qos_remote_dev"] = os.environ.get("RDMA_QOS_REMOTE_DEV", "cpu:0")
+    cfg["rdma_qos_direction"] = os.environ.get("RDMA_QOS_DIRECTION", "read")
 print(json.dumps(cfg, separators=(",", ":")))
 PY
     )

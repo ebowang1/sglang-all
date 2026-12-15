@@ -1,4 +1,4 @@
-"""Mooncake L3 RDMA READ control sharing the Prefill EP window signal.
+"""Mooncake L3 RDMA control sharing the Prefill EP window signal.
 
 The C++ watcher lives on the exact TransferEngine passed to MooncakeStore. This
 module only owns registration and lifetime; it does not issue transfers.
@@ -36,14 +36,45 @@ def validate_config(args) -> None:
         raise ValueError("L3 RDMA QoS requires --cuda-graph-backend-prefill disabled")
 
 
-def register_engine(shared_engine, targets, *, local_dev="cpu:0", remote_dev="cpu:0"):
-    """Attach a watcher to the shared engine and the rank's existing signal."""
-    from sglang.srt.mem_cache.prefill_ep_qos import registered_signal
+_DIRECTIONS = frozenset(("read", "write", "all"))
 
-    gpu_id = shared_engine.gpu_id
-    signal = registered_signal(gpu_id)
-    if signal is None:
-        raise RuntimeError(f"No Prefill EP QoS signal initialized for GPU {gpu_id}")
+
+def _normalize_rules(rules):
+    normalized = []
+    for rule in rules or []:
+        if isinstance(rule, (str, bytes)):
+            raise ValueError("A pause rule must contain four fields, not a string")
+        try:
+            values = tuple(rule)
+            local_dev, remote_agent, remote_dev, direction = values
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Each pause rule must be (local_dev, remote_agent, remote_dev, direction)"
+            ) from exc
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError("Pause rule fields must be non-empty strings")
+        local_dev, remote_agent, remote_dev, direction = (
+            value.strip() for value in values
+        )
+        if direction not in _DIRECTIONS:
+            raise ValueError(
+                f"Invalid RDMA pause direction {direction!r}; expected read, write, or all"
+            )
+        normalized.append((local_dev, remote_agent, remote_dev, direction))
+    if not normalized:
+        raise ValueError("Mooncake RDMA QoS requires at least one pause rule")
+    return normalized
+
+
+def register_engine(
+    shared_engine,
+    targets,
+    *,
+    local_dev="cpu:0",
+    remote_dev="cpu:0",
+    direction="read",
+):
+    """Attach one L3 rule group to the rank's existing Prefill EP signal."""
     if isinstance(targets, str):
         targets = [item.strip() for item in targets.split(",") if item.strip()]
     targets = list(targets or [])
@@ -51,30 +82,35 @@ def register_engine(shared_engine, targets, *, local_dev="cpu:0", remote_dev="cp
         raise ValueError(
             "Mooncake L3 RDMA QoS requires storage extra_config.rdma_qos_targets"
         )
+    rules = [(local_dev, target, remote_dev, direction) for target in targets]
+    register_engine_rules(shared_engine, rules)
+
+
+def register_engine_rules(shared_engine, rules):
+    """Register independent target/media/direction rules on one shared watcher."""
+    from sglang.srt.mem_cache.prefill_ep_qos import registered_signal
+
+    gpu_id = shared_engine.gpu_id
+    signal = registered_signal(gpu_id)
+    if signal is None:
+        raise RuntimeError(f"No Prefill EP QoS signal initialized for GPU {gpu_id}")
+    rules = _normalize_rules(rules)
     engine = shared_engine.engine
-    rc = engine.register_pause_signal(
-        signal.host_address,
-        local_dev,
-        targets,
-        remote_dev,
-        "read",
-    )
+    rc = engine.register_pause_rules(signal.host_address, rules)
     if rc != 0:
         raise RuntimeError(f"Failed to register Mooncake RDMA watcher: rc={rc}")
     with _lock:
         previous = _engines.pop(gpu_id, None)
-        # register_pause_signal() already replaces the watcher on this C++
+        # register_pause_rules() already replaces the watcher on this C++
         # engine. Unregistering the same Python wrapper here would tear down
         # the newly registered watcher and leave _engines with an inactive one.
         if previous is not None and previous.engine is not engine:
             previous.engine.unregister_pause_signal()
         _engines[gpu_id] = shared_engine
     logger.info(
-        "Mooncake L3 RDMA QoS watcher registered: gpu=%s targets=%s local=%s remote=%s",
+        "Mooncake RDMA QoS watcher registered: gpu=%s rules=%s",
         gpu_id,
-        targets,
-        local_dev,
-        remote_dev,
+        rules,
     )
 
 
