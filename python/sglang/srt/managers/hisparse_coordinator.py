@@ -577,25 +577,36 @@ class HiSparseCoordinator:
 
         self.wait_for_pending_backup()
         schedule_stream = device_module.current_stream()
-        with device_module.stream(self.decode_backup_stream):
-            self.decode_backup_stream.wait_stream(schedule_stream)
-            if self.decode_producer_stream is not None:
-                self.decode_backup_stream.wait_stream(self.decode_producer_stream)
-            self.mem_pool_host.backup_from_device_all_layer(
-                self.mem_pool_device,
-                host_locs,
-                device_locs,
-                io_backend="kernel",
-            )
-            self._backup_done_event.record()
-            if host_locs.is_cuda:
-                host_locs.record_stream(self.decode_backup_stream)
-            if backup_req_indices.is_cuda:
-                backup_req_indices.record_stream(self.decode_backup_stream)
-            if actual_compressed_pos.is_cuda:
-                actual_compressed_pos.record_stream(self.decode_backup_stream)
-            if device_locs.is_cuda:
-                device_locs.record_stream(self.decode_backup_stream)
+        credit = getattr(self, "pd_credit", None)
+        swap_step = credit.enter_swap_out() if credit is not None else None
+        try:
+            with device_module.stream(self.decode_backup_stream):
+                self.decode_backup_stream.wait_stream(schedule_stream)
+                if self.decode_producer_stream is not None:
+                    self.decode_backup_stream.wait_stream(self.decode_producer_stream)
+                self.mem_pool_host.backup_from_device_all_layer(
+                    self.mem_pool_device,
+                    host_locs,
+                    device_locs,
+                    io_backend="kernel",
+                )
+                self._backup_done_event.record()
+                if credit is not None:
+                    completion_event = device_module.Event()
+                    completion_event.record()
+                    credit.complete_swap_out(swap_step, completion_event)
+                if host_locs.is_cuda:
+                    host_locs.record_stream(self.decode_backup_stream)
+                if backup_req_indices.is_cuda:
+                    backup_req_indices.record_stream(self.decode_backup_stream)
+                if actual_compressed_pos.is_cuda:
+                    actual_compressed_pos.record_stream(self.decode_backup_stream)
+                if device_locs.is_cuda:
+                    device_locs.record_stream(self.decode_backup_stream)
+        except BaseException:
+            if credit is not None:
+                credit.abort_swap_out(swap_step)
+            raise
         self._has_pending_backup = True
 
     def wait_for_pending_backup(self) -> None:

@@ -267,6 +267,23 @@ case "${PD_RDMA_QOS:-off}" in
         ;;
 esac
 
+case "${PD_CREDIT:-off}" in
+    on)
+        EXTRA_ARGS+=(--enable-pd-rdma-credit
+                     --pd-credit-bind-host "${PD_CREDIT_BIND_HOST:-0.0.0.0}"
+                     --pd-credit-port "${PD_CREDIT_PORT:-19090}")
+        if [ "${ROLE}" = "decode" ]; then
+            : "${PD_CREDIT_TARGETS:?set Prefill credit agent host:port targets}"
+            EXTRA_ARGS+=(--pd-credit-targets "$PD_CREDIT_TARGETS")
+        fi
+        ;;
+    off) ;;
+    *)
+        echo "[err] PD_CREDIT must be on or off"
+        exit 1
+        ;;
+esac
+
 # --- 调试：跳过 warmup ---
 WARMUP_ARGS=()
 if [ "${SKIP_WARMUP}" = "1" ]; then

@@ -700,6 +700,10 @@ class ServerArgs:
     enable_prefill_ep_qos: bool = False
     enable_hicache_l3_rdma_qos: bool = False
     enable_pd_rdma_qos: bool = False
+    enable_pd_rdma_credit: bool = False
+    pd_credit_bind_host: str = "0.0.0.0"
+    pd_credit_port: int = 19090
+    pd_credit_targets: Optional[str] = None
     # NIC-detour HiCache H2D arm (HND); mutually exclusive with prefill EP QoS.
     hicache_nic_h2d: bool = False
     hicache_nic_max_fetch: int = 8192
@@ -1103,6 +1107,10 @@ class ServerArgs:
             from sglang.srt.mem_cache.pd_rdma_qos import validate_config as validate_pd
 
             validate_pd(self)
+        if self.enable_pd_rdma_credit:
+            from sglang.srt.disaggregation.pd_credit_runtime import validate_config as validate_credit
+
+            validate_credit(self)
         if self.hicache_nic_h2d:
             from sglang.srt.mem_cache.nic_h2d import validate_config as validate_nic
 
@@ -6565,6 +6573,29 @@ class ServerArgs:
             help="Pause Mooncake PD RDMA WRITE during eager Prefill DeepEP "
             "normal Dispatch/Combine windows. Decode targets are learned from "
             "PD registration messages.",
+        )
+        parser.add_argument(
+            "--enable-pd-rdma-credit",
+            action="store_true",
+            help="Enable Decode-driven credit/lease admission for Mooncake PD WRITE.",
+        )
+        parser.add_argument(
+            "--pd-credit-bind-host",
+            type=str,
+            default=ServerArgs.pd_credit_bind_host,
+            help="Prefill PD credit agent bind host.",
+        )
+        parser.add_argument(
+            "--pd-credit-port",
+            type=int,
+            default=ServerArgs.pd_credit_port,
+            help="Base PD credit agent port; each GPU adds its GPU id.",
+        )
+        parser.add_argument(
+            "--pd-credit-targets",
+            type=str,
+            default=ServerArgs.pd_credit_targets,
+            help="Comma-separated Prefill credit agent host:port targets for Decode.",
         )
         parser.add_argument(
             "--hicache-nic-h2d",

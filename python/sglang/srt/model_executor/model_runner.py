@@ -3285,6 +3285,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     return _do_forward()
             return _do_forward()
 
+    def _decode_pd_credit_scope(self, forward_batch: ForwardBatch):
+        credit = getattr(self, "pd_credit", None)
+        if (
+            credit is None
+            or not forward_batch.forward_mode.is_decode()
+            or self.is_draft_worker
+            or get_is_capture_mode()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return contextlib.nullcontext()
+        return credit.forward_window()
+
     def _prefill_ep_qos_scope(self, forward_batch: ForwardBatch):
         if (
             not (
@@ -3575,7 +3587,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             ctx_mgr = contextlib.nullcontext()
         else:
             ctx_mgr = forward_context(ForwardContext(attn_backend=self.attn_backend))
-        with ctx_mgr:
+        with ctx_mgr, self._decode_pd_credit_scope(forward_batch):
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"

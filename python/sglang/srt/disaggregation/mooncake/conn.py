@@ -242,6 +242,19 @@ class MooncakeKVManager(CommonKVManager):
 
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.server_args.enable_pd_rdma_credit
+        ):
+            from sglang.srt.disaggregation.pd_credit_runtime import (
+                ensure_prefill_agent,
+            )
+
+            ensure_prefill_agent(
+                self,
+                self.server_args.pd_credit_bind_host,
+                self.server_args.pd_credit_port,
+            )
 
     def register_buffer_to_engine(self):
         # Batch register KV data buffers
@@ -1460,6 +1473,12 @@ class MooncakeKVManager(CommonKVManager):
                 if room == "None":
                     register_info = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
                     self.decode_kv_args_table[mooncake_session_id] = register_info
+                    if self.server_args.enable_pd_rdma_credit:
+                        from sglang.srt.disaggregation.pd_credit_runtime import (
+                            register_decode_session,
+                        )
+
+                        register_decode_session(self, mooncake_session_id)
                     if self.server_args.enable_pd_rdma_qos:
                         if register_info.dst_gpu_id < 0:
                             raise RuntimeError(

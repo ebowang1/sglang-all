@@ -66,12 +66,14 @@ class TestPdCreditControl(unittest.TestCase):
         self.agent.close()
         with self.assertRaises(self.control.PdCreditProtocolError):
             self.controller.revoke(self.session)
+        self.controller.unregister_target(self.session, *self.agent.address)
         self.agent = self.control.PdCreditAgent(self.gate, timeout=0.2)
         self.controller.register_target(self.session, *self.agent.address)
         self.assertTrue(self.controller.grant(self.session, 100, 1000))
 
     def test_lost_ack_does_not_retry_same_epoch(self):
         self.agent.close()
+        self.controller.unregister_target(self.session, *self.agent.address)
         self.agent = self.control.PdCreditAgent(self.gate, timeout=0.2)
         original_handler = self.agent.handle_credit_message
         self.agent.handle_credit_message = DropFirstAckAgent(original_handler).handle_credit_message
@@ -81,6 +83,28 @@ class TestPdCreditControl(unittest.TestCase):
         self.assertEqual(self.gate.snapshot(self.session)["remaining_bytes"], 100)
         self.assertTrue(self.controller.grant(self.session, 100, 1000))
         self.assertEqual(self.gate.snapshot(self.session)["remaining_bytes"], 100)
+
+    def test_fanout_to_multiple_prefill_agents(self):
+        gate_b = self.gate_module.PdCreditGate(
+            chunk_bytes=4, max_block_seconds=0.01
+        )
+        agent_b = self.control.PdCreditAgent(gate_b, timeout=0.2)
+        try:
+            self.controller.register_target(self.session, *agent_b.address)
+            self.assertTrue(self.controller.grant(self.session, 100, 1000))
+            self.assertEqual(self.gate.snapshot(self.session)["remaining_bytes"], 100)
+            self.assertEqual(gate_b.snapshot(self.session)["remaining_bytes"], 100)
+            self.assertTrue(self.controller.revoke(self.session))
+            self.assertTrue(self.gate.snapshot(self.session)["revoked"])
+            self.assertTrue(gate_b.snapshot(self.session)["revoked"])
+        finally:
+            agent_b.close()
+
+    def test_reset_allows_new_controller_epoch(self):
+        self.assertTrue(self.controller.grant(self.session, 100, 1000))
+        self.controller.reset(self.session)
+        self.assertEqual(self.gate.snapshot(self.session)["epoch"], -1)
+        self.assertTrue(self.controller.grant(self.session, 100, 1000))
 
     def test_invalid_frame_is_an_agent_error(self):
         connection = self.control.PdCreditConnection(*self.agent.address, timeout=0.2)

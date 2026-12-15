@@ -74,7 +74,10 @@ class PdCreditAgent(socketserver.ThreadingTCPServer):
         if message_type == "HELLO":
             return {"type": "HELLO_ACK"}
         session, epoch = _session_and_epoch(message)
-        if message_type == "GRANT":
+        if message_type == "RESET":
+            self.gate.reset(session)
+            accepted = True
+        elif message_type == "GRANT":
             accepted = self.gate.grant(
                 session,
                 epoch,
@@ -180,16 +183,27 @@ class PdCreditController:
     def register_target(self, session, host, port, *, initial_epoch=0):
         with self._lock:
             target = self._targets.setdefault(
-                session, {"host": host, "port": port, "epoch": initial_epoch}
+                session, {"targets": set(), "epoch": initial_epoch}
             )
-            target["host"] = host
-            target["port"] = port
-            previous = self._connections.pop(session, None)
+            address = (host, port)
+            target["targets"].add(address)
+            connections = self._connections.setdefault(session, {})
+            previous = connections.pop(address, None)
             if previous is not None:
                 previous.close()
-            self._connections[session] = PdCreditConnection(
+            connections[address] = PdCreditConnection(
                 host, port, timeout=self.timeout
             )
+
+    def unregister_target(self, session, host, port):
+        with self._lock:
+            address = (host, port)
+            target = self._targets.get(session)
+            if target is not None:
+                target["targets"].discard(address)
+            connection = self._connections.get(session, {}).pop(address, None)
+            if connection is not None:
+                connection.close()
 
     def _next_epoch(self, session):
         target = self._targets[session]
@@ -198,8 +212,24 @@ class PdCreditController:
 
     def _request(self, session, message):
         with self._lock:
-            connection = self._connections[session]
-            return connection.request(message)
+            results = []
+            errors = []
+            for address, connection in self._connections[session].items():
+                try:
+                    results.append(connection.request(message))
+                except Exception as exc:
+                    errors.append(f"{address}: {exc}")
+            if errors:
+                raise PdCreditProtocolError("; ".join(errors))
+            return all(results)
+
+    def reset(self, session):
+        with self._lock:
+            self._targets[session]["epoch"] = 0
+        return self._request(
+            session,
+            {"type": "RESET", "session": session, "epoch": 0},
+        )
 
     def grant(self, session, credit_bytes, valid_for_ms):
         with self._lock:
@@ -224,13 +254,12 @@ class PdCreditController:
         )
 
     def ping(self, session):
-        with self._lock:
-            connection = self._connections[session]
-            return connection.request({"type": "PING"})
+        return self._request(session, {"type": "PING"})
 
     def close(self):
         with self._lock:
-            for connection in self._connections.values():
-                connection.close()
+            for connections in self._connections.values():
+                for connection in connections.values():
+                    connection.close()
             self._connections.clear()
             self._targets.clear()

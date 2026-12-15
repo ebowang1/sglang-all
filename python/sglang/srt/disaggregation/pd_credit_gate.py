@@ -27,16 +27,29 @@ class PdCreditGate:
     Existing local EP pause remains an independent downstream gate.
     """
 
-    def __init__(self, *, chunk_bytes=4 * 1024 * 1024, max_block_seconds=5.0):
+    def __init__(
+        self, *, chunk_bytes=4 * 1024 * 1024, max_block_seconds=5.0,
+        allow_unlisted=False,
+    ):
         if chunk_bytes <= 0:
             raise ValueError("chunk_bytes must be positive")
         if max_block_seconds <= 0:
             raise ValueError("max_block_seconds must be positive")
         self.chunk_bytes = int(chunk_bytes)
         self.max_block_seconds = float(max_block_seconds)
+        self.allow_unlisted = allow_unlisted
         self._condition = threading.Condition(threading.RLock())
         self._states = {}
         self._fail_open_count = 0
+
+    def register_target(self, session_id):
+        with self._condition:
+            self._states.setdefault(session_id, _CreditState())
+
+    def reset(self, session_id):
+        with self._condition:
+            self._states[session_id] = _CreditState()
+            self._condition.notify_all()
 
     def grant(self, session_id, epoch, credit_bytes, valid_for_seconds):
         if epoch < 0 or credit_bytes <= 0 or valid_for_seconds <= 0:
@@ -70,6 +83,8 @@ class PdCreditGate:
         with self._condition:
             deadline = time.monotonic() + self.max_block_seconds
             while True:
+                if self.allow_unlisted and session_id not in self._states:
+                    return requested
                 state = self._states.setdefault(session_id, _CreditState())
                 now = time.monotonic()
                 if not state.revoked and now < state.expires_at:

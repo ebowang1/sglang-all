@@ -119,6 +119,24 @@ class TestPdCreditGate(unittest.TestCase):
         self.assertEqual(gate.snapshot("decode-a")["fail_open_count"], 1)
         self.assertEqual(gate.snapshot("decode-b")["fail_open_count"], 1)
 
+    def test_unlisted_sessions_bypass_only_until_registered(self):
+        gate = self.module.PdCreditGate(
+            chunk_bytes=4, max_block_seconds=0.01, allow_unlisted=True
+        )
+        raw = FakeRawEngine()
+        self.assertEqual(gate.transfer_sync_write(raw, "other", 1000, 3000, 4), 0)
+        gate.register_target("decode")
+        self.assertEqual(gate.transfer_sync_write(raw, "decode", 1000, 3000, 4), 0)
+        self.assertEqual(gate.snapshot("decode")["fail_open_count"], 1)
+
+    def test_reset_allows_new_controller_epoch(self):
+        gate = self.gate()
+        gate.grant("decode", 100, 100, 1.0)
+        gate.reset("decode")
+        self.assertEqual(gate.snapshot("decode")["epoch"], -1)
+        self.assertTrue(gate.snapshot("decode")["revoked"])
+        self.assertTrue(gate.grant("decode", 1, 100, 1.0))
+
     def test_transfer_failure_does_not_refund_reserved_credit(self):
         gate = self.gate()
         gate.grant("decode", 1, 100, 1.0)

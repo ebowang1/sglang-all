@@ -1149,6 +1149,19 @@ class Scheduler(
                 num_reserved_decode_tokens=self.server_args.num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
             )
+            if self.server_args.enable_pd_rdma_credit:
+                from sglang.srt.disaggregation.pd_credit_runtime import (
+                    create_decode_credit,
+                )
+
+                self.pd_credit = create_decode_credit(
+                    self.disagg_decode_prealloc_queue.kv_manager,
+                    self.server_args.pd_credit_targets,
+                )
+                self.tp_worker.model_runner.pd_credit = self.pd_credit
+                if getattr(self, "hisparse_coordinator", None) is not None:
+                    self.hisparse_coordinator.pd_credit = self.pd_credit
+                self.pd_credit.start()
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             # *2 for the headroom.
