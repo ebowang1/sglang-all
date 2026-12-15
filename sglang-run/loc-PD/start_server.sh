@@ -5,14 +5,22 @@
 set -euo pipefail
 
 fail() { printf '[start] %s\n' "$*" >&2; exit 2; }
-NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|uniq|rdma|both]}"
+NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|static|uniq|hnd|rdma|both]}"
 [[ $# -le 2 && "$NODE_RANK" =~ ^[01]$ ]] || fail 'expected node-rank 0 or 1 and optional experiment arm'
 arm="${2:-}"
-case "$arm" in ''|default|uniq|hnd|rdma|both) ;; *) fail 'arm must be default, uniq, hnd, rdma or both';; esac
+case "$arm" in ''|default|static|uniq|hnd|rdma|both) ;; *) fail 'arm must be default, static, uniq, hnd, rdma or both';; esac
 cache_source="${CACHE_SOURCE:-host}"
 case "$cache_source" in host|storage) ;; *) fail 'CACHE_SOURCE must be host or storage';; esac
-if [[ "$arm" == rdma || "$arm" == both ]]; then
+if [[ "$arm" == rdma || "$arm" == both || "$arm" == static ]]; then
     [[ "$cache_source" == storage ]] || fail "$arm requires CACHE_SOURCE=storage"
+fi
+if [[ "$arm" == static ]]; then
+    : "${NCCL_IB_TC:?static requires NCCL_IB_TC}"
+    : "${NVSHMEM_IB_TRAFFIC_CLASS:?static requires NVSHMEM_IB_TRAFFIC_CLASS}"
+    : "${MC_IB_TC:?static requires MC_IB_TC}"
+    for tc_value in "$NCCL_IB_TC" "$NVSHMEM_IB_TRAFFIC_CLASS" "$MC_IB_TC"; do
+        [[ "$tc_value" =~ ^[0-9]+$ && "$tc_value" -le 255 ]] || fail 'static TC values must be integers in [0,255]'
+    done
 fi
 [[ -z "$arm" || -n "${HEAD_ADDR:-}" ]] || fail 'set HEAD_ADDR explicitly and identically on both pilot nodes'
 HEAD_ADDR="${HEAD_ADDR:-29.209.104.16}"
@@ -40,7 +48,9 @@ if [[ -n "$arm" ]]; then
         both) server_args+=(--enable-prefill-ep-qos --enable-hicache-l3-rdma-qos);;
         hnd)  server_args+=(--hicache-nic-h2d
                             --hicache-nic-num-qps "${NIC_QPS:-64}"
-                            --hicache-nic-max-fetch "${NIC_MAX_FETCH:-8192}")
+                            --hicache-nic-qp-depth "${NIC_QP_DEPTH:-64}"
+                            --hicache-nic-max-fetch "${NIC_MAX_FETCH:-8192}"
+                            --hicache-nic-traffic-class "${NIC_TRAFFIC_CLASS:-160}")
               # Per-GPU NIC selection is the default (mlx5_bond_<gpu+1>); a single
               # explicit device would be wrong for 16 TP ranks. Set NIC_DEVICE only
               # to force one, after checking `nvidia-smi topo -m`.

@@ -705,6 +705,7 @@ class ServerArgs:
     hicache_nic_num_qps: int = 64
     hicache_nic_qp_depth: int = 64
     hicache_nic_device: Optional[str] = None
+    hicache_nic_traffic_class: int = 0
     hicache_ratio: float = 2.0
     hicache_size: int = 0
     hicache_write_policy: str = "write_through"
@@ -6585,6 +6586,13 @@ class ServerArgs:
             default=ServerArgs.hicache_nic_device,
             help="RDMA device for the NIC H2D detour, e.g. mlx5_bond_4. "
             "Default: auto-select by GPU index. Verify with nvidia-smi topo -m.",
+        )
+        parser.add_argument(
+            "--hicache-nic-traffic-class",
+            type=int,
+            default=ServerArgs.hicache_nic_traffic_class,
+            help="RoCE traffic class for HND QPs, encoded as DSCP << 2. "
+            "Loopback packets are marked but not scheduled; cross-NIC packets are classified.",
         )
         parser.add_argument(
             "--hicache-ratio",

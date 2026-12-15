@@ -13,7 +13,9 @@ import dataclasses
 import hashlib
 import json
 import math
+import random
 import re
+import statistics
 import sys
 import threading
 import time
@@ -58,7 +60,10 @@ def segment(a, rank, role, n, index=0):
 
 
 def workload(a):
-    p = a.prefix_len if a.prefix_len is not None else a.input_len * 19 // 20
+    if a.hit_ratio is not None:
+        p = math.ceil(a.input_len * a.hit_ratio / PAGE) * PAGE
+    else:
+        p = a.prefix_len if a.prefix_len is not None else a.input_len * 19 // 20
     u = a.input_len - p
     waves = [[] for _ in range(a.evict_count + 2)]
     for r in RANKS:
@@ -73,14 +78,24 @@ def workload(a):
     manifest = [{"phase": phase, "routed_dp_rank": r, "input_len": len(ids),
                  "input_sha256": digest(ids)} for wave in waves for phase, r, ids in wave]
     spec = {"schema": SCHEMA, "seed": a.seed, "round": a.round, "input_len": a.input_len,
-            "P": p, "G": PAGE, "U": u, "evict_count_per_rank": a.evict_count,
+            "P": p, "G": PAGE, "U": u, "target_hit_ratio": a.hit_ratio,
+            "constructed_prefix_ratio": p / a.input_len,
+            "evict_count_per_rank": a.evict_count,
             "evict_len": a.evict_len, "token_base": a.token_base, "token_pool_size": 64,
             "requests_per_dp": a.requests_per_dp,
             "cache_source": a.cache_source,
-            "ranks": list(RANKS), "sampling_params": SAMPLING, "requests": manifest}
+            "ranks": list(RANKS), "sampling_params": dict(SAMPLING, max_new_tokens=a.max_new_tokens),
+            "requests": manifest}
     if a.rolling:
         spec["rolling"] = {
             "request_stagger_ms": a.request_stagger_ms,
+            "dp_offsets_ms": a.dp_offsets_ms,
+            "max_inflight": a.max_inflight,
+        }
+    if a.poisson_rate is not None:
+        spec["poisson"] = {
+            "cluster_request_rate": a.poisson_rate,
+            "per_dp_request_rate": a.poisson_rate / len(RANKS),
             "dp_offsets_ms": a.dp_offsets_ms,
             "max_inflight": a.max_inflight,
         }
@@ -350,20 +365,30 @@ def settings(raw, a):
     require(cfg["deepep_mode"] in ("normal", "auto"), "normal DeepEP Prefill required")
     require(cfg["prefill_attention_backend"] in (None, "dsa"), "effective Prefill backend must be dsa")
     require(cfg["hicache_mem_layout"] in ("layer_first", "page_first"), "unsupported HiCache layout")
+    if a.arm == "static":
+        cfg["static_prio"] = {
+            "ep_traffic_class": a.ep_traffic_class,
+            "l3_traffic_class": a.l3_traffic_class,
+        }
     if a.arm == "hnd":
         # The NIC arm is only meaningful with a usable engine; its knobs are part
         # of the arm identity, so they travel into the report.
         nic_keys = ("hicache_nic_max_fetch", "hicache_nic_num_qps", "hicache_nic_qp_depth")
-        require(all(k in raw for k in nic_keys), "NIC H2D knobs are missing from server_info")
+        require(all(k in raw for k in (*nic_keys, "hicache_nic_traffic_class")),
+                "NIC H2D knobs are missing from server_info")
         knobs = {k: raw[k] for k in nic_keys}
         require(all(positive_int(v) for v in knobs.values()),
                 "NIC H2D knobs must be positive on the hnd arm")
+        traffic_class = raw["hicache_nic_traffic_class"]
+        require(type(traffic_class) is int and 0 <= traffic_class <= 255,
+                "NIC H2D traffic class must be in [0, 255]")
         cfg.update(knobs)
         cfg["hicache_nic"] = {
             "max_fetch": knobs["hicache_nic_max_fetch"],
             "num_qps": knobs["hicache_nic_num_qps"],
             "qp_depth": knobs["hicache_nic_qp_depth"],
             "device": raw.get("hicache_nic_device"),
+            "traffic_class": traffic_class,
         }
     build = raw["extra_metric_labels"]["qos_build"]
     require(isinstance(build, str) and re.fullmatch(r"[0-9a-f]{64}", build), "missing/invalid qos_build SHA256")
@@ -426,7 +451,8 @@ def admit(a, report):
                     f"DP {row['rank']}: need more L2 or less eviction for {a.requests_per_dp} sessions")
     model = get_json(a, "/model_info")
     require(model["model_path"] == a.model and model["is_generation"] is True and
-            "GlmMoeDsaForCausalLM" in model["architectures"], "require a generating GLM-5 DSA server")
+            a.model_arch in model["architectures"],
+            f"require a generating server with architecture {a.model_arch}")
     model_keys = ("model_path", "model_type", "architectures", "tokenizer_path", "weight_version")
     report["model"] = {k: model[k] for k in model_keys}
     ids = [[i] for i in range(a.token_base, a.token_base + 64)]
@@ -446,7 +472,9 @@ def admit(a, report):
     # Arm-defining switches are excluded from the pair identity; everything else
     # must match so a difference can only come from the mechanism under test.
     ARM_KEYS = ("enable_prefill_ep_qos", "hicache_nic_h2d", "hicache_nic",
-                "enable_hicache_l3_rdma_qos", "capacities", "max_req_input_len")
+                "hicache_nic_max_fetch", "hicache_nic_num_qps", "hicache_nic_qp_depth",
+                "hicache_nic_traffic_class", "enable_hicache_l3_rdma_qos", "static_prio",
+                "capacities", "max_req_input_len")
     pair_cfg = {k: v for k, v in cfg.items() if k not in ARM_KEYS}
     report["pair_fingerprint"] = digest([pair_cfg, report["model"], texts, report["workload_sha256"]])
     if a.arm != "default":
@@ -523,7 +551,13 @@ def events(response, deadline):
                 yield now, payload
 
 
-def check_meta(meta, row, ids_len, expected_tokens, cache_source):
+def compute_tpot(first_token_ts, end_ts, completion_tokens):
+    if completion_tokens <= 1:
+        return None
+    return (end_ts - first_token_ts) * 1000 / (completion_tokens - 1)
+
+
+def check_meta(meta, row, ids_len, expected_tokens, cache_source, expected_new_tokens=1):
     counts = meta.get("cached_tokens_details")
     total = meta.get("cached_tokens")
     # A cold request has no details in SGLang. Never infer a missing host/device count for a hit.
@@ -543,7 +577,8 @@ def check_meta(meta, row, ids_len, expected_tokens, cache_source):
                finish_reason=meta.get("finish_reason"))
     row["cache_pass"] = all(type(cache[k]) is int and cache[k] == v for k, v in want.items())
     require(type(row["dp_rank"]) is int and row["dp_rank"] == row["routed_dp_rank"], "DP routing not verified")
-    require(row["prompt_tokens"] == ids_len and type(row["completion_tokens"]) is int and row["completion_tokens"] == 1,
+    require(row["prompt_tokens"] == ids_len and type(row["completion_tokens"]) is int
+            and row["completion_tokens"] == expected_new_tokens,
             "unexpected prompt/completion token count")
     require((row["finish_reason"] or {}).get("type") in ("length", "stop"), f"abnormal finish: {row['finish_reason']}")
     require(row["cache_pass"], f"cache source/length mismatch: {cache} != {want}")
@@ -552,16 +587,18 @@ def check_meta(meta, row, ids_len, expected_tokens, cache_source):
 def send_one(a, spec, job, row, gate):
     phase, rank, ids = job
     measure = phase == "measure"
-    row.update(status="failed", ttft_ms=None, cache=None, cache_pass=None, error=None)
+    row.update(status="failed", ttft_ms=None, tpot_ms=None, cache=None, cache_pass=None, error=None)
     meta = {}
     try:
-        data = encoded({"input_ids": ids, "routed_dp_rank": rank, "stream": measure, "sampling_params": SAMPLING})
+        sampling = dict(SAMPLING, max_new_tokens=a.max_new_tokens)
+        data = encoded({"input_ids": ids, "routed_dp_rank": rank, "stream": measure, "sampling_params": sampling})
         gate.wait(timeout=a.timeout)
         start = row["start_monotonic_s"] = time.perf_counter()
         with open_http(a, "/generate", data) as res:
             if measure:
                 require(res.headers.get_content_type() == "text/event-stream", "expected /generate SSE")
                 done = False
+                first_token_ts = None
                 for ts, payload in events(res, start + a.timeout):
                     if payload == b"[DONE]":
                         done = True
@@ -573,13 +610,18 @@ def send_one(a, spec, job, row, gate):
                     output = event.get("output_ids") or []
                     has_token = (type(count) is int and count > 0) or any(type(i) is int and i >= 0 for i in output)
                     if has_token and row["ttft_ms"] is None:
+                        first_token_ts = ts
                         row["ttft_ms"] = (ts - start) * 1000
                         row["first_token_evidence"] = {"completion_tokens": count, "output_ids": output}
                 require(done and row["ttft_ms"] is not None, "incomplete stream or no generated token")
             else:
                 meta = json.load(res)["meta_info"]
             row["end_monotonic_s"] = time.perf_counter()
-        check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"])
+            if first_token_ts is not None:
+                row["tpot_ms"] = compute_tpot(
+                    first_token_ts, row["end_monotonic_s"], meta["completion_tokens"])
+        check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"],
+                   a.max_new_tokens if measure else 1)
         row["status"] = "passed"
     except Exception as exc:
         row["error"] = f"{type(exc).__name__}: {exc}"
@@ -665,6 +707,77 @@ def run_rolling_wave(a, spec, wave, rows, workers):
         list(orchestrators.map(schedule, RANKS))
 
 
+def poisson_arrivals(a, rank, count, first):
+    """Yield deterministic per-DP exponential arrivals; four streams sum to the cluster rate."""
+    rng = random.Random(a.seed * 2**32 + a.round * len(RANKS) + rank)
+    target = first
+    for _ in range(count):
+        interval = rng.expovariate(a.poisson_rate / len(RANKS))
+        target += interval
+        yield target, interval
+
+
+def run_poisson_wave(a, spec, wave, rows, workers):
+    """Run a finite Poisson pilot with bounded per-DP in-flight requests."""
+    jobs_by_rank = {
+        r: list(zip(wave, rows))[i * a.requests_per_dp:(i + 1) * a.requests_per_dp]
+        for i, r in enumerate(RANKS)
+    }
+
+    def schedule(rank):
+        pending = []
+        first = time.perf_counter() + a.dp_offsets_ms[rank] / 1000
+        arrivals = poisson_arrivals(a, rank, len(jobs_by_rank[rank]), first)
+        for index, ((job, row), (target, interval)) in enumerate(zip(jobs_by_rank[rank], arrivals)):
+            row.update(scheduled_start_monotonic_s=target,
+                       poisson_index=index,
+                       poisson_interval_s=interval,
+                       dp_offset_ms=a.dp_offsets_ms[rank],
+                       cluster_request_rate=a.poisson_rate)
+            if len(pending) >= a.max_inflight:
+                pending.pop(0).result()
+            remaining = target - time.perf_counter()
+            if remaining > 0:
+                time.sleep(remaining)
+            pending.append(workers.submit(send_one, a, spec, job, row,
+                                          threading.Barrier(1)))
+        for future in pending:
+            future.result()
+
+    with ThreadPoolExecutor(max_workers=len(RANKS)) as orchestrators:
+        list(orchestrators.map(schedule, RANKS))
+
+
+def wave_summary(rows):
+    attempted = len(rows)
+    passed = sum(row["status"] == "passed" for row in rows)
+    starts = [row["start_monotonic_s"] for row in rows if "start_monotonic_s" in row]
+    scheduled = [row["scheduled_start_monotonic_s"] for row in rows
+                 if "scheduled_start_monotonic_s" in row]
+    last_end = max(row["end_monotonic_s"] for row in rows) if rows else None
+    window = last_end - min(starts) if starts else None
+    scheduled_window = last_end - min(scheduled) if scheduled else None
+    offered_window = max(starts) - min(scheduled) if starts and scheduled else None
+    late_ms = [(row["start_monotonic_s"] - row["scheduled_start_monotonic_s"]) * 1000
+               for row in rows
+               if "start_monotonic_s" in row and "scheduled_start_monotonic_s" in row]
+    return {
+        "attempted": attempted,
+        "passed": passed,
+        "window_s": window,
+        "window_service_rate_req_s": attempted / window if passed == attempted and window else None,
+        "scheduled_window_s": scheduled_window,
+        "window_offered_rate_req_s": attempted / offered_window if offered_window else None,
+        "window_completed_rate_req_s": passed / scheduled_window if scheduled_window else None,
+        "ttft_p50_ms": statistics.median(
+            [row["ttft_ms"] for row in rows if row.get("ttft_ms") is not None] or [None]),
+        "tpot_p50_ms": statistics.median(
+            [row["tpot_ms"] for row in rows if row.get("tpot_ms") is not None] or [None]),
+        "mean_arrival_late_ms": sum(late_ms) / len(late_ms) if late_ms else None,
+        "max_arrival_late_ms": max(late_ms) if late_ms else None,
+    }
+
+
 def _run_waves(a, report, waves, cfg):
     spec = report["workload"]
     cursor = 0
@@ -675,7 +788,9 @@ def _run_waves(a, report, waves, cfg):
             cursor += count
             if wi == len(waves) - 1 and a.profile_dir:
                 start_profile(a, report)
-            if wi == len(waves) - 1 and a.rolling:
+            if wi == len(waves) - 1 and a.poisson_rate is not None:
+                run_poisson_wave(a, spec, wave, rows, workers)
+            elif wi == len(waves) - 1 and a.rolling:
                 run_rolling_wave(a, spec, wave, rows, workers)
             else:
                 gate = threading.Barrier(count)
@@ -683,11 +798,7 @@ def _run_waves(a, report, waves, cfg):
                 for f in futures:
                     f.result()
             if wi == len(waves) - 1:
-                ok = sum(row["status"] == "passed" for row in rows)
-                starts = [row["start_monotonic_s"] for row in rows if "start_monotonic_s" in row]
-                window = max(row["end_monotonic_s"] for row in rows) - min(starts) if starts else None
-                report["wave"] = {"attempted": count, "passed": ok, "window_s": window,
-                                  "window_service_rate_req_s": count / window if ok == count and window else None}
+                report["wave"] = wave_summary(rows)
             drained = wi in (0, len(waves) - 2)
             if drained:
                 barrier(a, cfg, report, wave[0][0])
@@ -704,21 +815,28 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="只输出可重放计划，无网络；缺省行为")
     mode.add_argument("--run", action="store_true", help="在已独占的试验服务上执行")
-    parser.add_argument("--arm", choices=("default", "uniq", "hnd", "rdma", "both"), help="预期服务配置；不会修改服务设置")
+    parser.add_argument("--arm", choices=("default", "static", "uniq", "hnd", "rdma", "both"), help="预期服务配置；不会修改服务设置")
+    parser.add_argument("--ep-traffic-class", type=int, help="static：EP 的 NCCL/NVSHMEM TC，例如 128")
+    parser.add_argument("--l3-traffic-class", type=int, help="static：L3 Mooncake TC，例如 160")
     parser.add_argument("--cache-source", choices=("host", "storage"), default="host", help="正式前缀必须来自 L2 Host 或 Mooncake L3 storage")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--round", type=int, default=0, help="跨轮隔离编号；同一配对须一致")
     parser.add_argument("--requests-per-dp", type=int, default=1, help="每个 DP 的独立并发会话数；用于跨请求重叠对照")
     parser.add_argument("--rolling", action="store_true", help="正式波次改为滚动错峰，限制在途请求；fill/eviction 仍按原波次")
+    parser.add_argument("--poisson-rate", type=float, help="正式波次使用 Poisson 到达，数值为全集群 req/s；与 --rolling 互斥")
     parser.add_argument("--request-stagger-ms", type=int, default=500, help="rolling：同一 DP 相邻请求的计划到达间隔")
-    parser.add_argument("--dp-offsets-ms", default="0,167,333,500", help="rolling：DP0～3 初始偏移，逗号分隔的四个非负整数")
-    parser.add_argument("--max-inflight", type=int, default=2, help="rolling：每个 DP 最多同时在途请求数")
-    parser.add_argument("--input-len", type=int, choices=(10240, 20480, 40960, 184320, 197120))
+    parser.add_argument("--dp-offsets-ms", default="0,167,333,500", help="rolling/Poisson：DP0～3 初始偏移，逗号分隔的四个非负整数")
+    parser.add_argument("--max-inflight", type=int, default=2, help="rolling/Poisson：每个 DP 最多同时在途请求数")
+    parser.add_argument("--input-len", type=int, help="固定总输入长度，必须为大于 64 的 64 倍数，可扫任意 seq")
+    parser.add_argument("--max-new-tokens", type=int, default=1, help="每请求输出 token 数；>1 时才计算 TPOT，正式 goodput 不应使用 1")
     parser.add_argument("--prefix-len", type=int, help="覆盖默认 95% 的历史前缀长度；必须为 64 的倍数，用于 98% 等对照")
+    parser.add_argument("--hit-ratio", type=float, help="按目标命中率向上对齐 prefix 到 64 的倍数；与 --prefix-len 互斥，例如 0.98")
     parser.add_argument("--evict-count", type=int, default=4, help="每个 DP 的驱逐请求数")
     parser.add_argument("--evict-len", type=int, default=16384, help="每次驱逐的页对齐 token 数")
     parser.add_argument("--token-base", type=int, default=16, help="64 个连续合成 ID；实跑验证服务端普通词表")
     parser.add_argument("--model", default=BASE_MODEL, help="必须吻合服务实际 model_path")
+    parser.add_argument("--model-arch", default="GlmMoeDsaForCausalLM",
+                        help="实际 /model_info architectures 中的类名；DeepSeek 需先查询后覆盖")
     parser.add_argument("--base-url")
     parser.add_argument("--output", help="独占创建 JSON；不覆盖已有结果")
     parser.add_argument("--paired-default", help="uniq 必须指定已通过的同负载 default JSON")
@@ -737,6 +855,12 @@ def main(argv=None):
             parser.error("provide --paired-default for every non-default measurement arm")
         if a.arm in ("rdma", "both") and a.cache_source != "storage":
             parser.error("rdma/both arms currently require --cache-source storage")
+        if a.arm == "static":
+            if a.cache_source != "storage":
+                parser.error("static currently requires --cache-source storage")
+            for name, value in (("ep", a.ep_traffic_class), ("l3", a.l3_traffic_class)):
+                if type(value) is not int or not 0 <= value <= 255:
+                    parser.error(f"static requires --{name}-traffic-class in [0,255]")
     a.seed = 1 if a.seed is None else a.seed
     a.input_len = a.input_len or 20480
     try:
@@ -745,9 +869,28 @@ def main(argv=None):
         parser.error("--dp-offsets-ms must contain four non-negative integers")
     if len(a.dp_offsets_ms) != len(RANKS) or any(x < 0 for x in a.dp_offsets_ms):
         parser.error("--dp-offsets-ms must contain four non-negative integers")
+    if a.poisson_rate is not None:
+        if a.rolling:
+            parser.error("--poisson-rate and --rolling are mutually exclusive")
+        if a.poisson_rate <= 0 or not math.isfinite(a.poisson_rate):
+            parser.error("--poisson-rate must be a positive finite cluster req/s")
+        if not 1 <= a.max_inflight <= a.requests_per_dp:
+            parser.error("Poisson requires 1<=max-inflight<=requests-per-dp")
     if a.rolling and (a.requests_per_dp < 2 or a.request_stagger_ms <= 0
                       or not 1 <= a.max_inflight <= a.requests_per_dp):
         parser.error("rolling requires requests-per-dp>=2, request-stagger-ms>0 and 1<=max-inflight<=requests-per-dp")
+    if a.hit_ratio is not None:
+        if a.prefix_len is not None:
+            parser.error("--hit-ratio and --prefix-len are mutually exclusive")
+        if not 0 < a.hit_ratio < 1:
+            parser.error("--hit-ratio must be in (0, 1)")
+        derived_prefix = math.ceil(a.input_len * a.hit_ratio / PAGE) * PAGE
+        if not 0 < derived_prefix < a.input_len:
+            parser.error("--hit-ratio leaves no new tokens; lower it or increase --input-len")
+    if a.input_len <= PAGE or a.input_len % PAGE:
+        parser.error("--input-len must be a multiple of 64 greater than 64")
+    if not 1 <= a.max_new_tokens <= 65536:
+        parser.error("--max-new-tokens must be in [1,65536]")
     if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 < a.evict_count <= 64 and
             64 <= a.evict_len <= 131072 and a.evict_len % PAGE == 0 and 0 <= a.token_base <= 2**30 and
             a.timeout > 0 and a.barrier_timeout > 0 and 1 <= a.requests_per_dp <= 8):

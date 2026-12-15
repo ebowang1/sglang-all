@@ -78,6 +78,7 @@ def _nic_h2d_args(server_args: ServerArgs) -> Optional[dict]:
         "num_qps": server_args.hicache_nic_num_qps,
         "qp_depth": server_args.hicache_nic_qp_depth,
         "device": server_args.hicache_nic_device,
+        "traffic_class": server_args.hicache_nic_traffic_class,
     }
 
 

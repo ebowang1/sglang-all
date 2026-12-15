@@ -68,6 +68,8 @@ def validate_config(args) -> None:
         raise ValueError("--hicache-nic-max-fetch must be positive")
     if args.hicache_nic_num_qps <= 0 or args.hicache_nic_qp_depth <= 0:
         raise ValueError("--hicache-nic-num-qps and --hicache-nic-qp-depth must be positive")
+    if not 0 <= args.hicache_nic_traffic_class <= 255:
+        raise ValueError("--hicache-nic-traffic-class must be in [0, 255]")
     if args.speculative_algorithm is not None:
         raise ValueError("--hicache-nic-h2d does not cover draft KV pools")
     import importlib.util
@@ -84,7 +86,8 @@ class NicH2dPlan:
     """Per-pool H2D route that moves KV through the NIC instead of through the SM."""
 
     def __init__(self, host, device_pool, item_bytes, layer_views, device_views,
-                 *, max_fetch_entries, num_qps, qp_queue_depth, device_name):
+                 *, max_fetch_entries, num_qps, qp_queue_depth, device_name,
+                 traffic_class=0):
         from hnd.dualpath import NicWriteGatherPath
 
         self.item_bytes = item_bytes
@@ -92,6 +95,7 @@ class NicH2dPlan:
         self.device_layers = device_views
         self.device_pool = device_pool
         self.max_fetch_entries = max_fetch_entries
+        self.traffic_class = traffic_class
         self._cpu_indices = None
         self._cpu_indices_key = None
         self._last_staging_s = None
@@ -109,6 +113,7 @@ class NicH2dPlan:
             max_sge_per_wr=_MAX_SGE_PER_WR,
             num_threads=128,
             device_name=device_name,
+            traffic_class=traffic_class,
         )
         self.staging = self.path.host_storage()
         self._contiguous = None
@@ -175,7 +180,8 @@ class NicH2dPlan:
     def describe(self) -> str:
         return (
             f"NIC H2D item_bytes={self.item_bytes} "
-            f"max_fetch={self.max_fetch_entries} device={self.path.engine.device_name}"
+            f"max_fetch={self.max_fetch_entries} device={self.path.engine.device_name} "
+            f"traffic_class={self.traffic_class}"
         )
 
     def stats(self) -> dict:
@@ -196,15 +202,22 @@ def _empty_pinned(rows: int, item_bytes: int):
     return torch.empty((rows, item_bytes), dtype=torch.uint8, pin_memory=True)
 
 
-def _plan_for_pool(pool, device_pool, *, max_fetch_entries, num_qps,
-                   qp_queue_depth, device_name):
-    """Build a plan for an MLA or DSA host pool, reusing the QoS view logic."""
+def _byte_rows(layer):
+    """Expose one storage row per token without copying strided page_first views."""
     import torch
 
+    if layer.stride(-1) != 1:
+        raise ValueError("NIC H2D requires contiguous elements within each HiCache row")
+    return layer.view(torch.uint8).reshape(layer.shape[0], -1)
+
+
+def _plan_for_pool(pool, device_pool, *, max_fetch_entries, num_qps,
+                   qp_queue_depth, device_name, traffic_class=0):
+    """Build a plan for an MLA or DSA host pool, reusing the QoS view logic."""
     if type(pool).__name__ == "MLATokenToKVPoolHost":
         buffer = pool.kv_buffer
-        layer_views = buffer.unbind(0 if pool.layout == "layer_first" else 1)
-        device_views = device_pool.kv_buffer
+        raw_layers = buffer.unbind(0 if pool.layout == "layer_first" else 1)
+        raw_device_layers = device_pool.kv_buffer
         item_bytes = pool.token_stride_size
     else:
         raise ValueError(
@@ -215,26 +228,29 @@ def _plan_for_pool(pool, device_pool, *, max_fetch_entries, num_qps,
         raise ValueError("NIC H2D requires pinned HiCache host storage")
     if item_bytes <= 0 or item_bytes % 4:
         raise ValueError(f"NIC H2D requires a 4-byte-aligned item, got {item_bytes}")
+    layer_views = [_byte_rows(layer) for layer in raw_layers]
+    device_views = [_byte_rows(layer) for layer in raw_device_layers]
     if any(
-        not layer.is_contiguous() or layer.stride(0) * layer.element_size() != item_bytes
-        for layer in layer_views
+        layer.shape[1] != item_bytes or layer.stride(1) != 1
+        for layer in (*layer_views, *device_views)
     ):
-        raise ValueError("NIC H2D requires dense per-layer HiCache rows")
+        raise ValueError("NIC H2D requires contiguous uint8 elements within each HiCache row")
     return NicH2dPlan(
         pool,
         device_pool,
         item_bytes,
-        list(layer_views),
+        layer_views,
         device_views,
         max_fetch_entries=max_fetch_entries,
         num_qps=num_qps,
         qp_queue_depth=qp_queue_depth,
         device_name=device_name,
+        traffic_class=traffic_class,
     )
 
 
 def bind_nic_h2d(host_pool, device_pool, io_backend, *, max_fetch_entries, num_qps,
-                 qp_queue_depth, device_name, device_index):
+                 qp_queue_depth, device_name, device_index, traffic_class=0):
     """Bind the NIC H2D route on every covered pool, or reject the whole stack.
 
     Mirrors ``bind_prefill_ep_qos``: anything unsupported fails before any pool is
@@ -278,6 +294,7 @@ def bind_nic_h2d(host_pool, device_pool, io_backend, *, max_fetch_entries, num_q
             num_qps=num_qps,
             qp_queue_depth=qp_queue_depth,
             device_name=device_name,
+            traffic_class=traffic_class,
         )
     if getattr(pool, "_prefill_ep_qos", None) is not None:
         plan.close()

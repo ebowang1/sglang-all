@@ -35,6 +35,9 @@ class Tensor(np.ndarray):
     def element_size(self):
         return self.itemsize
 
+    def stride(self, dim):
+        return self.strides[dim]
+
     def unbind(self, dim):
         return tuple(self.swapaxes(0, dim))
 
@@ -102,6 +105,9 @@ class FakeDeviceLayer(np.ndarray):
     def element_size(self):
         return self.itemsize
 
+    def stride(self, dim):
+        return self.strides[dim]
+
 
 def _idx(values):
     return np.asarray(list(values), dtype=np.int64).view(Tensor)
@@ -165,12 +171,15 @@ def _fake_read_recv(count, log):
 
 def _fake_path_factory(**kwargs):
     log = kwargs.pop("_log")
+    staging = np.empty(kwargs["source"].shape, dtype=np.uint8).view(Tensor)
+    engine = FakeEngine(staging, log)
     return types.SimpleNamespace(
-        engine=FakeEngine(np.empty((8, 64), dtype=np.uint8), log),
-        host_storage=lambda: np.empty((8, 64), dtype=np.uint8).view(Tensor),
+        engine=engine,
+        host_storage=lambda: staging,
         write_gather_cpu_host=lambda idx: log.append(("write", int(idx.shape[0]))),
-        read_recv=lambda n: _fake_read_recv(n, log),
+        read_recv=lambda n: engine.read_recv(n),
         close=lambda: log.append(("close",)),
+        kwargs=kwargs,
     )
 
 
@@ -190,6 +199,7 @@ class TestValidateConfig(unittest.TestCase):
             hicache_nic_max_fetch=8192,
             hicache_nic_num_qps=64,
             hicache_nic_qp_depth=64,
+            hicache_nic_traffic_class=0,
             speculative_algorithm=None,
         )
         for key, value in over.items():
@@ -220,7 +230,13 @@ class TestValidateConfig(unittest.TestCase):
 
     def test_accepts_supported_stack(self):
         with patch("importlib.util.find_spec", return_value=object()):
-            self.mod.validate_config(self.base())
+            self.mod.validate_config(self.base(hicache_nic_traffic_class=160))
+
+    def test_rejects_invalid_traffic_class(self):
+        for value in (-1, 256):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "traffic-class"):
+                    self.mod.validate_config(self.base(hicache_nic_traffic_class=value))
 
 
 class TestPlanOrder(unittest.TestCase):
@@ -267,6 +283,31 @@ class TestPlanOrder(unittest.TestCase):
         plan, _, _, device_pool = self._plan()
         with self.assertRaisesRegex(ValueError, "reroute"):
             plan.load_layer(object(), _idx([0]), _idx([0]), 0, "kernel")
+
+
+class TestPageFirstPlan(unittest.TestCase):
+    def test_strided_byte_rows_and_traffic_class(self):
+        MODULE_LOG.clear()
+        mod = _load_nic_module(lambda **kw: _fake_path_factory(**dict(kw, _log=MODULE_LOG)))
+        pool = type("MLATokenToKVPoolHost", (), {})()
+        pool.layout = "page_first"
+        pool.kv_buffer = np.arange(8 * 2 * 4, dtype=np.uint8).reshape(8, 2, 1, 4).view(Tensor)
+        pool.token_stride_size = 4
+        device_pool = types.SimpleNamespace(kv_buffer=[
+            np.zeros((8, 1, 4), dtype=np.uint8).view(FakeDeviceLayer) for _ in range(2)
+        ])
+        plan = mod._plan_for_pool(
+            pool, device_pool, max_fetch_entries=8, num_qps=1,
+            qp_queue_depth=4, device_name="mlx5_bond_4", traffic_class=160,
+        )
+        self.assertEqual(plan.host_layers[0].shape, (8, 4))
+        self.assertEqual(plan.host_layers[0].stride(0), 8)
+        self.assertEqual(plan.path.kwargs["traffic_class"], 160)
+        plan.load_layer(device_pool, _idx([0, 1]), _idx([3, 5]), 0, "kernel")
+        expected = np.asarray(pool.kv_buffer)[[0, 1], 0, 0, :]
+        actual = np.asarray(device_pool.kv_buffer[0]).reshape(8, 4)[[3, 5]]
+        np.testing.assert_array_equal(actual, expected)
+        plan.close()
 
 
 if __name__ == "__main__":

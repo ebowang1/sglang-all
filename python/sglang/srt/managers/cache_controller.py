@@ -331,6 +331,7 @@ class HiCacheController:
                 num_qps=nic_h2d_args["num_qps"],
                 qp_queue_depth=nic_h2d_args["qp_depth"],
                 device_name=nic_h2d_args["device"],
+                traffic_class=nic_h2d_args["traffic_class"],
                 device_index=self.device,
             )
         self.layer_num = self.mem_pool_device.layer_num
