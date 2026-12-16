@@ -278,6 +278,24 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(summary["ep_error"])
         self.assertTrue((self.args.out/"cdf.csv").exists())
 
+    def test_simultaneous_reads_across_workers(self):
+        # Four posts at the same timestamp, including two on one worker.
+        (self.root / "tasks.tsv").write_text("1 11 0\n1 12 0\n2 21 0\n2 22 0\n3 31 0\n")
+        def record(tid, event, end):
+            f = "rdma_endpoint" if event == "post" else "worker_pool"
+            return (f"I {tid} {f}.cpp:1] [RDMA-READ] event={event} peer=a:1@nic "
+                    f"post_ns=10 cqe_ns={end} bytes=64 memory_type=1 endpoint_present=1\n")
+        log = self.root / "service.log"
+        text = "".join(record(t, "post", 0) for t in (11, 11, 21, 31))
+        text += "".join(record(t, "cqe", i) for i, t in enumerate((22, 12, 31, 12), 13))
+        log.write_text(text)
+        def intervals():
+            return list(collect.read_intervals(self.root, ["a:1"], [0], 0, 100))
+        self.assertEqual(intervals(), [(0, 10, i) for i in range(13, 17)])
+        log.write_text(text.replace("I 31 worker_pool", "I 22 worker_pool"))
+        with self.assertRaisesRegex(ValueError, "unmatched CQE"):
+            intervals()
+
     def test_incomplete_read(self):
         with self.assertRaisesRegex(ValueError, "incomplete READ"):
             self.make_trace(0, bad=True)

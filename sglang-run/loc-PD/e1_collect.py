@@ -39,8 +39,8 @@ def read_intervals(node, peers, dp_set, lo, hi):
         pid, tid, dp = map(int, line.split())
         require(dp in dp_set, "unexpected local DP")
         for key in (pid, tid):
-            require(tids.setdefault(key, dp) == dp, "ambiguous TID")
-    pending = set()
+            require(tids.setdefault(key, (pid, dp)) == (pid, dp), "ambiguous TID")
+    pending = {}
     with (node / "service.log").open(encoding="utf-8", errors="replace") as src:
         for line in src:
             if "[RDMA-READ]" not in line:
@@ -55,14 +55,19 @@ def read_intervals(node, peers, dp_set, lo, hi):
             require(peer.split("@")[0] in peers and mem == present == "1", "foreign READ")
             match = THREAD.search(prefix)
             require(match and int(match[1]) in tids, "missing READ thread mapping")
-            dp = tids[int(match[1])]
-            key = (dp, peer, start, size)
+            # The post and CQE may run on different threads of one worker.
+            # Concurrent workers in a DP can post identical lengths in the
+            # same ns. Even within a worker, equal starts have the same
+            # interval union regardless of which CQE belongs to which post.
+            pid, dp = tids[int(match[1])]
+            key = (pid, dp, peer, start, size)
             if kind == "post":
-                require(key not in pending, "duplicate post")
-                pending.add(key)
+                pending[key] = pending.get(key, 0) + 1
             else:
                 require(key in pending and end >= start, "unmatched CQE")
-                pending.remove(key)
+                pending[key] -= 1
+                if not pending[key]:
+                    del pending[key]
                 if end > lo and end > start:
                     yield dp, start, end
     require(not pending, "incomplete READ log")
