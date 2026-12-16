@@ -149,6 +149,23 @@ class Pipeline(unittest.TestCase):
         self.assertIsNone(s["ep"])
         self.assertEqual(len((self.args.out/"cdf.csv").read_text().splitlines()), 5)
 
+    def test_prefetch_proof_does_not_relabel_host(self):
+        d = self.execute()
+        w = d["workload"]
+        d["collection"]["cache_validation"] = "prefetch"
+        d["prefetch_verified"] = True
+        for r in d["requests"]:
+            if r["phase"] == "measure":
+                r.update(cache_pass=False, cache=dict(host=w["P"], device=0, storage=0, total=w["P"]))
+                event = d["prefetch_diagnostics"][str(r["dp_rank"])][0]
+                event.update(truncated=False, requested_prefetch_length=w["input_len"],
+                             allocated_prefetch_length=w["input_len"], storage_hit_length=w["P"],
+                             completed_prefetch_tokens=w["P"])
+        self.assertEqual(collect.validate(d)[0]["cache"]["storage"], 0)
+        event["truncated"] = True
+        with self.assertRaises(ValueError):
+            collect.validate(d)
+
     def test_eviction(self):
         d = self.execute("eviction")
         self.assertEqual(self.calls, ["fill"]*4 + ["evict_0"]*4 + ["measure"]*4)

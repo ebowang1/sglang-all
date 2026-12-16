@@ -513,6 +513,9 @@ def admit(a, report):
                 and baseline["server"]["hicache_nic_h2d"] is False
                 and baseline["server"].get("enable_hicache_l3_rdma_qos", False) is False,
                 "paired default must be a passed measurement from this client (not dry-run)")
+        if a.verify_prefetch:
+            require(baseline.get("prefetch_verified"), "unverified Default")
+            verify_prefetch_evidence(baseline)
         require(report["pair_fingerprint"] == baseline["pair_fingerprint"],
                 "paired default build/version, model, settings, vocabulary or workload differ")
         caps = baseline["server"]["capacities"]
@@ -586,7 +589,37 @@ def compute_tpot(first_token_ts, end_ts, completion_tokens):
     return (end_ts - first_token_ts) * 1000 / (completion_tokens - 1)
 
 
-def check_meta(meta, row, ids_len, expected_tokens, cache_source, expected_new_tokens=1):
+def full_local_or_storage(cache, prefix):
+    # Accept source ambiguity only with a full prefix and no device reuse.
+    return (all(type(cache.get(k)) is int and cache[k] >= 0
+                for k in ("device", "host", "storage", "total"))
+            and cache["device"] == 0
+            and cache["total"] == prefix == cache["host"] + cache["storage"])
+
+
+def verify_prefetch_evidence(report):
+    """Pair every measured request with exactly one completed same-DP READ."""
+    seen = set()
+    w = report["workload"]
+    for row in report["requests"]:
+        if row["phase"] != "measure":
+            continue
+        rid = row.get("request_id")
+        require(rid and rid not in seen, "missing or duplicate request ID")
+        seen.add(rid)
+        events = report["prefetch_diagnostics"][str(row["dp_rank"])]
+        matches = [e for e in events if e["request_id"] == rid]
+        require(len(matches) == 1, f"{rid}: missing or ambiguous prefetch")
+        e = matches[0]
+        require(full_local_or_storage(row["cache"], w["P"])
+                and e["state"] == "completed" and not e["truncated"]
+                and e["requested_prefetch_length"] == e["allocated_prefetch_length"] == w["input_len"]
+                and e["storage_hit_length"] == e["completed_prefetch_tokens"] == w["P"],
+                f"{rid}: incomplete prefetch or wrong total hit")
+
+
+def check_meta(meta, row, ids_len, expected_tokens, cache_source, expected_new_tokens=1,
+               *, verify_prefetch=False):
     counts = meta.get("cached_tokens_details")
     total = meta.get("cached_tokens")
     # A cold request has no details in SGLang. Never infer a missing host/device count for a hit.
@@ -611,7 +644,10 @@ def check_meta(meta, row, ids_len, expected_tokens, cache_source, expected_new_t
             and row["completion_tokens"] == expected_new_tokens,
             "unexpected prompt/completion token count")
     require((row["finish_reason"] or {}).get("type") in ("length", "stop"), f"abnormal finish: {row['finish_reason']}")
-    require(row["cache_pass"], f"cache source/length mismatch: {cache} != {want}")
+    if verify_prefetch:
+        require(full_local_or_storage(cache, expected_tokens), f"incomplete cache hit: {cache}")
+    else:
+        require(row["cache_pass"], f"cache source/length mismatch: {cache} != {want}")
 
 
 def send_one(a, spec, job, row, gate):
@@ -650,8 +686,12 @@ def send_one(a, spec, job, row, gate):
             if first_token_ts is not None:
                 row["tpot_ms"] = compute_tpot(
                     first_token_ts, row["end_monotonic_s"], meta["completion_tokens"])
-        check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"],
-                   a.max_new_tokens if measure else 1)
+        if measure and getattr(a, "verify_prefetch", False):
+            check_meta(meta, row, len(ids), spec["P"], spec["cache_source"],
+                       a.max_new_tokens, verify_prefetch=True)
+        else:
+            check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"],
+                       a.max_new_tokens if measure else 1)
         row["status"] = "passed"
     except Exception as exc:
         row["error"] = f"{type(exc).__name__}: {exc}"
@@ -763,6 +803,9 @@ def run(a, report, waves):
         if any(cfg["prefetch_diag_enabled"]):
             try:
                 collect_diagnostics(a, report)
+                if a.verify_prefetch:
+                    verify_prefetch_evidence(report)
+                    report["prefetch_verified"] = True
             except Exception as exc:
                 errors.append(f"diagnostics: {exc}")
         if errors:
@@ -930,6 +973,8 @@ def main(argv=None):
     parser.add_argument("--hit-ratio", type=float, help="按目标命中率向上对齐 prefix 到 64 的倍数；与 --prefix-len 互斥，例如 0.98")
     parser.add_argument("--cache-reset-mode", choices=("eviction", "flush"), default="eviction",
                         help="flush: storage only, reset dedicated server after drained fill")
+    parser.add_argument("--verify-prefetch", action="store_true",
+                        help="draft only: verify full L3 READ and total hit, preserve reported tiers")
     parser.add_argument("--require-prefetch-diag", action="store_true",
                         help="require SGLANG_HICACHE_PREFETCH_DIAG=1 on all DPs")
     parser.add_argument("--expected-l3-bytes", type=int, help="verify capacity in every Master snapshot")
@@ -948,6 +993,10 @@ def main(argv=None):
     parser.add_argument("--profile-dir", help="T3：仅对正式波次采集 CPU/GPU profile 到该目录（两机各看自己的目录）；默认关闭，避免污染 TTFT")
     parser.add_argument("--nsys", action="store_true", help="与 --profile-dir 联用：仅触发 cudaProfilerStart/Stop，配合 NSYS=1 启动，避免 Kineto 大文件")
     a = parser.parse_args(argv)
+    if a.verify_prefetch:
+        if a.cache_reset_mode != "flush" or a.cache_source != "storage":
+            parser.error("--verify-prefetch requires storage + flush")
+        a.require_prefetch_diag = True
     if a.expected_l3_bytes is not None and (
             a.expected_l3_bytes <= 0 or a.cache_source != "storage"):
         parser.error("--expected-l3-bytes requires positive capacity and --cache-source storage")
@@ -1018,6 +1067,7 @@ def main(argv=None):
                   "workload_sha256": digest(spec), "traffic": "synthetic input IDs, not natural language",
                   "profile": "disabled; latency-only pilot", "failure_reason": None}
         report["collection"] = {
+            "cache_validation": "prefetch" if a.verify_prefetch else "strict",
             "topology": os.environ.get("TOPOLOGY"),
             "expected_l3_bytes": a.expected_l3_bytes,
             "read_diag": os.environ.get("READ_DIAG"),
@@ -1027,6 +1077,8 @@ def main(argv=None):
             report.update(status="failed", requests=[dict(q, status="not_sent") for q in spec["requests"]], barriers=[])
             try:
                 run(a, report, waves)
+                if a.verify_prefetch:
+                    require(report.get("prefetch_verified"), "unverified prefetch")
                 report["status"] = "passed"
             except (Exception, KeyboardInterrupt) as exc:
                 report["failure_reason"] = f"{type(exc).__name__}: {exc}"

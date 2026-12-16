@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 from l3_overlap_report import classify_ep
-from prefill_ep_qos_pilot import digest, require, validate_flush
+from prefill_ep_qos_pilot import digest, require, validate_flush, verify_prefetch_evidence
 
 ARMS = {"default": "Default", "both": "uniQ(both)", "static": "StaticPrio", "hnd": "DualPath-HND"}
 OPS = ("dispatch", "combine")
@@ -140,9 +140,15 @@ def validate(d):
     rows = [r for r in d["requests"] if r["phase"] == "measure"]
     for dp in range(4):
         require(sum(r["dp_rank"] == dp for r in rows) == w["requests_per_dp"], "missing DP sample")
+    by_read = d["collection"].get("cache_validation") == "prefetch"
+    if by_read:
+        require(mode == "flush" and d.get("prefetch_verified"), "missing READ evidence")
+        verify_prefetch_evidence(d)
+    else:
+        require(all(r["cache_pass"] and r["cache"]["device"] == r["cache"]["host"] == 0
+                    and r["cache"]["storage"] == w["P"] for r in rows), "cache source mismatch")
     require(len(rows) == 4 * w["requests_per_dp"] and all(
-        r["status"] == "passed" and r["cache_pass"] and r["cache"]["device"] == r["cache"]["host"] == 0
-        and r["cache"]["storage"] == w["P"] and r["prompt_tokens"] == w["input_len"]
+        r["status"] == "passed" and r["prompt_tokens"] == w["input_len"]
         and r["completion_tokens"] == w["sampling_params"]["max_new_tokens"] for r in rows
     ), "invalid sample or cache source")
     require(w["P"] / w["input_len"] >= .98, "L3 hit below 98%")
@@ -206,9 +212,11 @@ def collect(args):
         writer.writerows((i / n, t, u) for i, (t, u) in enumerate(zip(x, y), 1))
     rates = [wave["window_offered_rate_req_s"], wave["window_completed_rate_req_s"]]
     key = [args.point, w["poisson"]["cluster_request_rate"], ARMS[d["arm"]]]
-    a = ["passed", n, fmt(rates), wave["mean_arrival_late_ms"],
+    hits = [sum(r["cache"][k] for r in rows) / prompt for k in ("device", "host", "storage")]
+    status = "prefetch_verified" if d.get("prefetch_verified") else "passed"
+    a = [status, n, fmt(rates), wave["mean_arrival_late_ms"],
          *[fmt([statistics.median(v), statistics.mean(v)]) for v in (x, y)],
-         goodput, fmt(throughput), fmt([0, 0, 100 * w["P"] / w["input_len"]]), args.report.name]
+         goodput, fmt(throughput), fmt([100 * v for v in hits]), args.report.name]
     b = [n, fmt(quantiles(x)), fmt(quantiles(y)), goodput, "cdf.csv"]
     ep, error = None, None
     c = ["not_measured"] * 5 + [throughput[2], "no evidence"]
@@ -232,7 +240,7 @@ def collect(args):
         samples=n, target=key[1], offered=rates[0], completed=rates[1],
         mean_late_ms=wave["mean_arrival_late_ms"], P=w["P"], U=w["U"],
         evict_count=w["evict_count_per_rank"], seq=w["input_len"], arm=d["arm"],
-        hit_l3=w["P"] / w["input_len"], tok_s=throughput, slo_ms=args.slo_ms,
+        hit_l3=hits[2], hit_total=sum(hits), prefetch_verified=d.get("prefetch_verified", False), tok_s=throughput, slo_ms=args.slo_ms,
         goodput=goodput, ttft_ms=quantiles(x), tpot_ms=quantiles(y),
         ttft_mean_ms=statistics.mean(x), tpot_mean_ms=statistics.mean(y),
         ep=ep, ep_error=error, preliminary=n < 1000 or d["collection"]["read_diag"] != "0",
