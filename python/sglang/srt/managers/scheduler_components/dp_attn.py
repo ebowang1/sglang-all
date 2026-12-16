@@ -14,6 +14,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_ep_qos import eligible_ep_collective
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.observability.metrics_collector import DPCooperationInfo
@@ -221,6 +222,7 @@ def prepare_mlp_sync_batch_raw(
         can_run_breakable_cuda_graph=can_run_breakable_cuda_graph,
     )
 
+    ep_qos_eligible = False
     all_extend_in_batch = False  # No evidence of global purity if gather is skipped.
     if not skip_all_gather:
         mlp_sync_info.all_gather(device=device, group=group)
@@ -232,6 +234,7 @@ def prepare_mlp_sync_batch_raw(
             # flag that is also true for mixed batches and target verify.
             tbo_info = tbo_info.cpu()
             modes = tbo_info[:, 1].tolist()
+            ep_qos_eligible = eligible_ep_collective(modes, ForwardMode)
             all_extend_in_batch = ForwardMode.EXTEND in modes and all(
                 mode in (ForwardMode.EXTEND, ForwardMode.IDLE) for mode in modes
             )
@@ -257,6 +260,7 @@ def prepare_mlp_sync_batch_raw(
     if batch_to_gather is not None:
         if enable_prefill_ep_qos and dp_size > 1:
             batch_to_gather.all_extend_in_batch = all_extend_in_batch
+            batch_to_gather.ep_qos_eligible = ep_qos_eligible
         _update_gather_batch(
             batch_to_gather, mlp_sync_info, require_mlp_tp_gather, skip_all_gather
         )
@@ -293,8 +297,7 @@ class SchedulerDPAttnAdapter:
             require_mlp_tp_gather=require_mlp_tp_gather(self.server_args),
             disable_overlap_schedule=self.server_args.disable_overlap_schedule,
             offload_tags=self.offload_tags,
-            # RDMA-only needs the same global pure-Prefill proof even when
-            # SM copies are disabled; otherwise its EP signal scope stays empty.
+            # RDMA-only needs the same collective evidence as the SM path.
             enable_prefill_ep_qos=(
                 self.server_args.enable_prefill_ep_qos
                 or self.server_args.enable_hicache_l3_rdma_qos

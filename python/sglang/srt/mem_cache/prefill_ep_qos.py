@@ -24,6 +24,13 @@ _forward_signal: ContextVar[HiCacheQosSignal | None] = ContextVar(
 )
 
 
+def eligible_ep_collective(modes, mode):
+    """Require global evidence of eager prefill work, including padded ranks."""
+    prefill = (mode.EXTEND, mode.MIXED)
+    allowed = (*prefill, mode.DECODE, mode.IDLE)
+    return any(m in prefill for m in modes) and all(m in allowed for m in modes)
+
+
 def validate_config(args: ServerArgs) -> None:
     """Validate effective (already normalized) settings; never change EP routing."""
     if not args.enable_prefill_ep_qos:
@@ -101,6 +108,9 @@ def prefill_forward_scope(device) -> Iterator[None]:
         yield
     finally:
         _forward_signal.reset(token)
+        # Also unwind an early READ marker if a hook failed before phase B.
+        if getattr(signal, "read_group", None) is not None:
+            signal.release_reads()
 
 
 def active_signal() -> HiCacheQosSignal | None:

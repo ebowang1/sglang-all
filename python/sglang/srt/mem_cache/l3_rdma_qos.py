@@ -84,6 +84,20 @@ def register_engine(
             "Mooncake L3 RDMA QoS requires storage extra_config.rdma_qos_targets"
         )
     rules = [(local_dev, target, remote_dev, direction) for target in targets]
+    from sglang.srt.mem_cache.prefill_ep_qos import registered_signal
+
+    signal = registered_signal(shared_engine.gpu_id)
+    group = getattr(signal, "read_group", None)
+    if group is not None:
+        if direction != "read" or not local_dev.startswith(("cpu:", "numa:")):
+            raise ValueError("L3 group requires CPU READ rules")
+        group.attach(shared_engine.engine, [r[1] for r in _normalize_rules(rules)])
+        logger.info(
+            "L3 READ group attached gpu=%s ranks=%s max_outstanding_wqe=%s",
+            shared_engine.gpu_id,
+            group.ranks,
+            group.limit,
+        )
     register_engine_rules_for_owner(shared_engine, "l3", rules)
 
 
@@ -109,7 +123,10 @@ def _replace_rule_groups(shared_engine, groups):
             if previous is not None:
                 previous.engine.unregister_pause_signal()
             return
-        rc = engine.register_pause_rules(signal.host_address, merged)
+        # The shared gate is checked synchronously at post. Keep the local
+        # watcher for legacy rules and reduce its resume polling interval.
+        poll = (10,) if getattr(signal, "read_group", None) is not None else ()
+        rc = engine.register_pause_rules(signal.host_address, merged, *poll)
         if rc != 0:
             raise RuntimeError(f"Failed to register Mooncake RDMA watcher: rc={rc}")
         previous = _engines.get(gpu_id)

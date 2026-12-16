@@ -65,6 +65,13 @@ if [[ "$cache_source" == storage ]]; then
     if [[ "$arm" == rdma || "$arm" == both ]]; then
         : "${RDMA_QOS_TARGETS:?set comma-separated TransferEngine agents}"
         export RDMA_QOS_DIRECTION="${RDMA_QOS_DIRECTION:-read}"
+        # Eight local TP processes share the L3 NIC. Keep Default unchanged.
+        if [[ "$RDMA_QOS_DIRECTION" == read ]]; then
+            export SGLANG_L3_QOS_LOCAL_RANKS=8
+            export MAX_OUTSTANDING_WQE="${MAX_OUTSTANDING_WQE:-24}"
+            [[ "$MAX_OUTSTANDING_WQE" =~ ^[1-9][0-9]{0,4}$ ]] && (( MAX_OUTSTANDING_WQE <= 65535 )) || fail 'invalid MAX_OUTSTANDING_WQE'
+            printf '[start] L3 READ local_ranks=8 max_outstanding_wqe=%s per engine\n' "$MAX_OUTSTANDING_WQE"
+        fi
         case "$RDMA_QOS_DIRECTION" in
             read|write|all) ;;
             *) fail 'RDMA_QOS_DIRECTION must be read, write or all';;

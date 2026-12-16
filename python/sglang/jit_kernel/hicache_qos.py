@@ -19,6 +19,8 @@ def _marker_module() -> Module:
         cuda_files=["hicache_qos.cuh"],
         cuda_wrappers=[
             ("write", "&hicache_qos::write"),
+            ("register_read_group", "&hicache_qos::register_read_group"),
+            ("write_read_group", "&hicache_qos::write_read_group"),
             ("mapped_host_address", "&hicache_qos::mapped_host_address"),
         ],
     )
@@ -71,6 +73,9 @@ class HiCacheQosSignal:
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
+        self.read_group = None
+        self._read_epoch = 0
+        self._read_armed = False
         with torch.cuda.device(device):
             self._marker = _marker_module()
             self._anchor = torch.empty(1, dtype=torch.uint8, device=device)
@@ -103,11 +108,49 @@ class HiCacheQosSignal:
         with torch.cuda.device(self.device):
             _copy_module(size, unroll)
 
+    def bind_read_group(self, tp_rank):
+        from sglang.srt.mem_cache.l3_read_group import ReadGroup
+
+        with torch.cuda.device(self.device):
+            if self.read_group is None:
+                self.read_group = ReadGroup(
+                    tp_rank,
+                    lambda addr, size: self._marker.register_read_group(
+                        self._anchor, addr, size
+                    ),
+                )
+
+    def arm_reads(self):
+        if self.read_group is None or self._read_armed:
+            return
+        # Distinguish adjacent windows even if no CPU sender saw the zero.
+        self._read_epoch = (self._read_epoch % 0xFFFFFFFF) + 1
+        with torch.cuda.device(self.device):
+            self._marker.write_read_group(
+                self._anchor, self.read_group.device_address, self._read_epoch
+            )
+        self._read_armed = True
+
+    def release_reads(self):
+        if not self._read_armed:
+            return
+        with torch.cuda.device(self.device):
+            self._marker.write_read_group(
+                self._anchor, self.read_group.device_address, 0
+            )
+        self._read_armed = False
+
     def write(self, paused: bool) -> None:
         if type(paused) is not bool:
             raise TypeError("HiCache pause marker must be a bool")
         with torch.cuda.device(self.device):
-            self._marker.write(self._anchor, self._address, paused)
+            if paused:
+                self.arm_reads()
+            try:
+                self._marker.write(self._anchor, self._address, paused)
+            finally:
+                if not paused:
+                    self.release_reads()
 
     def watchdog_triggered(self) -> bool:
         """Sticky diagnostic. Only read after synchronizing *both* copy streams."""

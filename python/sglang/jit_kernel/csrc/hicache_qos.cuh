@@ -44,6 +44,16 @@ inline int64_t mapped_host_address(tvm::ffi::TensorView anchor, int64_t address)
   return reinterpret_cast<int64_t>(attr.devicePointer);
 }
 
+inline int64_t register_read_group(tvm::ffi::TensorView anchor, int64_t address, int64_t size) {
+  host::RuntimeCheck(anchor.device().device_type == kDLCUDA && address != 0 && size > 0, "Invalid READ group");
+  host::RuntimeDeviceCheck(cudaHostRegister(reinterpret_cast<void*>(address), size, cudaHostRegisterMapped));
+  return mapped_host_address(anchor, address);
+}
+
+inline void write_read_group(tvm::ffi::TensorView anchor, int64_t address, int64_t epoch) {
+  host::LaunchKernel(1, 1, anchor.device())(mark, reinterpret_cast<uint32_t*>(address), uint32_t(epoch));
+}
+
 inline void write(tvm::ffi::TensorView anchor, int64_t address, bool paused) {
   host::LaunchKernel(1, 1, anchor.device())(mark, reinterpret_cast<uint32_t*>(address), uint32_t(paused));
 }

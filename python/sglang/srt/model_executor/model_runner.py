@@ -569,7 +569,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             or server_args.enable_pd_rdma_qos
         ) and not self.is_draft_worker:
             # The same stream-ordered window can drive SM copies and RDMA.
-            initialize_signal(self.device, self.gpu_id)
+            signal = initialize_signal(self.device, self.gpu_id)
+            if server_args.enable_hicache_l3_rdma_qos and os.getenv(
+                "SGLANG_L3_QOS_LOCAL_RANKS"
+            ):
+                signal.bind_read_group(self.tp_rank)
 
         # Initialize MooncakeTransferEngine
         self.init_shared_mooncake_transfer_engine()
@@ -3277,7 +3281,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 **kwargs,
             )
 
-        with ctx:
+        with ctx, self._prefill_ep_qos_scope(forward_batch):
             if pdmux_override:
                 with forward_context(
                     ForwardContext(attn_backend=self.decode_attn_backend)
@@ -3311,19 +3315,22 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         ):
             return contextlib.nullcontext()
 
-        # MLP synchronization may have rewritten a local DECODE/IDLE/VERIFY
-        # into EXTEND for padding. Only an idle participant in a proven pure
-        # prefill collective may inherit the prefill window.
-        mode = forward_batch._original_forward_mode or forward_batch.forward_mode
+        # Mixed collectives may execute via forward_decode on one rank and
+        # forward_extend/idle elsewhere. Only Normal DeepEP consumes this scope.
+        mode = forward_batch._original_forward_mode
+        if mode is None:
+            mode = forward_batch.forward_mode
         if self.dp_size > 1:
-            pure_prefill = forward_batch.all_extend_in_batch and mode in (
+            eligible = forward_batch.ep_qos_eligible and mode in (
                 ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DECODE,
                 ForwardMode.IDLE,
             )
         else:
-            pure_prefill = mode == ForwardMode.EXTEND
+            eligible = mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         if (
-            not pure_prefill
+            not eligible
             or get_is_capture_mode()
             or torch.cuda.is_current_stream_capturing()
         ):

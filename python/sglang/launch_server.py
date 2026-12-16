@@ -66,6 +66,14 @@ if __name__ == "__main__":
     server_args = prepare_server_args(sys.argv[1:])
 
     try:
-        run_server(server_args)
+        if server_args.enable_hicache_l3_rdma_qos and os.getenv(
+            "SGLANG_L3_QOS_LOCAL_RANKS"
+        ):
+            from sglang.srt.mem_cache.l3_read_group import launch_group
+
+            with launch_group(server_args):
+                run_server(server_args)
+        else:
+            run_server(server_args)
     finally:
         kill_process_tree(os.getpid(), include_parent=False)

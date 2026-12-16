@@ -481,6 +481,10 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
     ):
+        # Pre-arm only L3 reads. Local copy pause still starts in dispatch_b.
+        signal = active_signal() if self.async_finish else None
+        if signal is not None:
+            signal.arm_reads()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and self.use_fp8:
@@ -617,6 +621,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         else:
             raise NotImplementedError()  # triton runner was supported but it's temporarily disabled
 
+        signal = active_signal() if self.async_finish else None
+        if signal is not None:
+            signal.arm_reads()
         previous_event = Buffer.capture() if self.async_finish else None
         return output, previous_event
 
