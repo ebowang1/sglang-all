@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from queue import Empty
 from typing import TYPE_CHECKING, Dict, List, Optional
 
@@ -185,6 +186,12 @@ class HiRadixCache(RadixCache):
         self.ongoing_load_back = {}
         # record the ongoing prefetch requests
         self.ongoing_prefetch = {}
+        # Only scheduler-thread code touches the bounded history. No tokens or KV.
+        self.prefetch_diagnostics = (
+            deque(maxlen=128)
+            if os.getenv("SGLANG_HICACHE_PREFETCH_DIAG") == "1"
+            else None
+        )
         self.ongoing_backup = {}
         # track per-request tokens loaded from storage (L3 hits)
         # key: request_id, value: number of tokens actually loaded from storage
@@ -592,7 +599,10 @@ class HiRadixCache(RadixCache):
             for req_id in _drain_queue(cc.prefetch_revoke_queue, n_revoke):
                 info = self.ongoing_prefetch.pop(req_id, None)
                 if info is not None:
-                    last_host_node, token_ids, _, _ = info
+                    last_host_node, token_ids, _, operation = info
+                    self._finish_prefetch_diag(
+                        operation, "revoked", reason="storage_hit_below_threshold"
+                    )
                     last_host_node.release_host()
                     cc.prefetch_tokens_occupied -= len(token_ids)
                     if cc.prefetch_tokens_occupied < 0:
@@ -719,6 +729,8 @@ class HiRadixCache(RadixCache):
         self.token_to_kv_pool_host.clear()
         # Clear per-request tracking dicts
         self.prefetch_loaded_tokens_by_reqid.clear()
+        if self.prefetch_diagnostics is not None:
+            self.prefetch_diagnostics.clear()
         self.evictable_host_leaves.clear()
         super().reset()
 
@@ -1426,6 +1438,7 @@ class HiRadixCache(RadixCache):
         # Track tokens actually loaded from storage for this request (L3 hits)
         loaded_from_storage = min_completed_tokens - matched_length
         self.prefetch_loaded_tokens_by_reqid[req_id] = loaded_from_storage
+        self._finish_prefetch_diag(operation, "completed", min_completed_tokens)
 
         if self.enable_storage_metrics:
             self.storage_metrics_collector.log_prefetched_tokens(loaded_from_storage)
@@ -1482,6 +1495,35 @@ class HiRadixCache(RadixCache):
             host_hit_length=host_hit_length,
         )
 
+    def _begin_prefetch_diag(self, req_id, length):
+        cc = self.cache_controller
+        row = {
+            "request_id": req_id,
+            "requested_prefetch_length": length,
+            "host_free_tokens": cc.mem_pool_host.available_size(),
+            "host_free_tokens_after_eviction": None,
+            "prefetch_capacity_limit": getattr(cc, "prefetch_capacity_limit", None),
+            "prefetch_tokens_occupied": getattr(cc, "prefetch_tokens_occupied", 0),
+            "allocated_prefetch_length": 0,
+            "storage_hit_length": None,
+            "completed_prefetch_tokens": 0,
+            "prefetch_skip_reason": None,
+            "state": "skipped",
+        }
+        self.prefetch_diagnostics.append(row)
+        return row
+
+    @staticmethod
+    def _finish_prefetch_diag(operation, state, completed=0, reason=None):
+        row = getattr(operation, "prefetch_diag", None)
+        if row is not None:
+            row.update(
+                state=state,
+                storage_hit_length=getattr(operation, "storage_hit_length", None),
+                completed_prefetch_tokens=completed,
+                prefetch_skip_reason=reason,
+            )
+
     def prefetch_from_storage(
         self,
         req_id: str,
@@ -1498,17 +1540,32 @@ class HiRadixCache(RadixCache):
         # align the number of fetching tokens to the page size
         prefetch_key = prefetch_key.page_aligned(self.page_size)
         prefetch_length = len(prefetch_key)
-        if (
-            not self.enable_storage
-            or prefetch_length < self.prefetch_threshold
-            or self.cache_controller.prefetch_rate_limited()
-        ):
+        diag = (
+            self._begin_prefetch_diag(req_id, prefetch_length)
+            if self.prefetch_diagnostics is not None
+            else None
+        )
+        if not self.enable_storage:
+            if diag is not None:
+                diag["prefetch_skip_reason"] = "storage_disabled"
+            return
+        if prefetch_length < self.prefetch_threshold:
+            if diag is not None:
+                diag["prefetch_skip_reason"] = "below_threshold"
+            return
+        if self.cache_controller.prefetch_rate_limited():
+            if diag is not None:
+                diag["prefetch_skip_reason"] = "rate_limited"
             return
 
         last_host_node.protect_host()
         host_indices = self.cache_controller.mem_pool_host.alloc(prefetch_length)
         if host_indices is None:
             self.evict_host(prefetch_length)
+            if diag is not None:
+                diag["host_free_tokens_after_eviction"] = (
+                    self.cache_controller.mem_pool_host.available_size()
+                )
             host_indices = self.cache_controller.mem_pool_host.alloc(prefetch_length)
         if host_indices is None:
             available_size = self.cache_controller.mem_pool_host.available_size()
@@ -1519,9 +1576,13 @@ class HiRadixCache(RadixCache):
                     prefetch_length
                 )
                 if host_indices is None:
+                    if diag is not None:
+                        diag["prefetch_skip_reason"] = "allocation_failed"
                     last_host_node.release_host()
                     return
             else:
+                if diag is not None:
+                    diag["prefetch_skip_reason"] = "host_space_below_threshold"
                 last_host_node.release_host()
                 # no sufficient host memory for prefetch
                 return
@@ -1533,6 +1594,13 @@ class HiRadixCache(RadixCache):
             prefix_keys,
             **self._get_extra_pools(),
         )
+        if diag is not None:
+            diag.update(
+                allocated_prefetch_length=prefetch_length,
+                truncated=prefetch_length < diag["requested_prefetch_length"],
+                state="submitted",
+            )
+            operation.prefetch_diag = diag
         self.ongoing_prefetch[req_id] = (
             last_host_node,
             prefetch_key,
@@ -1741,6 +1809,7 @@ class HiRadixCache(RadixCache):
         completed_tokens, _ = self.cache_controller.terminate_prefetch(operation)
         self._barrier_attn_groups()
         last_host_node.release_host()
+        self._finish_prefetch_diag(operation, "cancelled", completed_tokens, "cancelled")
         del self.ongoing_prefetch[rid]
         self.cache_controller.append_host_mem_release(host_indices[:completed_tokens])
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)

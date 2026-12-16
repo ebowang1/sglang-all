@@ -712,8 +712,9 @@ class HiCacheController:
         self.ack_write_queue.clear()
         self.ack_load_queue.clear()
         if self.enable_storage:
-            self.prefetch_thread.join()
-            self.backup_thread.join()
+            # Also join the auxiliary READ worker before reusing the stop
+            # event and host pages on a local flush.
+            self._stop_storage_threads()
             self.prefetch_queue.queue.clear()
             self.backup_queue.queue.clear()
             self.prefetch_revoke_queue.queue.clear()
@@ -1118,6 +1119,8 @@ class HiCacheController:
                     storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
                 )
                 storage_hit_count = storage_hit_count_tensor.item()
+                # Keep the group minimum even for a revoked (short-hit) operation.
+                operation.storage_hit_length = storage_hit_count
 
                 if storage_hit_count < self.prefetch_threshold:
                     # not to prefetch if not enough benefits

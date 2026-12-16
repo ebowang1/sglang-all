@@ -3570,6 +3570,7 @@ class Scheduler(
             self.token_to_kv_pool_allocator.clear()
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
+            self._hicache_flush_epoch = getattr(self, "_hicache_flush_epoch", 0) + 1
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
@@ -3608,7 +3609,14 @@ class Scheduler(
         ):
             # Read-only observation on the replying DP participant. Never force a
             # CUDA sync or advance the controller's ACK queues from a status query.
+            history = getattr(self.tree_cache, "prefetch_diagnostics", None)
             ret["hicache_l2"] = {
+                "flush_epoch": getattr(self, "_hicache_flush_epoch", 0),
+                "l1_free_tokens": int(self.token_to_kv_pool_allocator.available_size()),
+                "host_free_tokens": int(controller.mem_pool_host.available_size()),
+                "prefetch_tokens_occupied": getattr(controller, "prefetch_tokens_occupied", 0),
+                "prefetch_capacity_limit": getattr(controller, "prefetch_capacity_limit", None),
+                "prefetch_diagnostics": None if history is None else list(history),
                 "dp_rank": self.ps.attn_dp_rank,
                 "host_token_capacity": int(controller.mem_pool_host.size),
                 "write_drained": (

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""GLM-5 受控配对试跑（stdlib；缺省仅 dry-run）。不启动/修改服务，不采集 profile。
+"""Paired HiCache pilot. Offline by default. Use --run only on a dedicated server.
 
-每个进程只做一个四请求测量波次。先 default，再在同一构建、同配置的新实例上
-以 --paired-default 引用成功的 default JSON 跑 uniq。--round 是隔离重复试验的编号，
-不是请求数。两臂使用相同 seed/round。务必为此实验独占服务；不调用 flush_cache。
+The default evicts with synthetic requests. Explicit storage-only flush mode
+resets all local DP caches once between drained fill and measurement.
 """
 
 import argparse
@@ -13,6 +12,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import statistics
@@ -65,7 +65,9 @@ def workload(a):
     else:
         p = a.prefix_len if a.prefix_len is not None else a.input_len * 19 // 20
     u = a.input_len - p
-    waves = [[] for _ in range(a.evict_count + 2)]
+    mode = getattr(a, "cache_reset_mode", "eviction")
+    count = 0 if mode == "flush" else a.evict_count
+    waves = [[] for _ in range(count + 2)]
     for r in RANKS:
         for session in range(a.requests_per_dp):
             # Session index keeps prefixes, guard tails and new tails disjoint,
@@ -73,15 +75,16 @@ def workload(a):
             prefix = segment(a, r, "prefix", p, session)
             waves[0].append(("fill", r, prefix + segment(a, r, "guard", PAGE, session)))
             waves[-1].append(("measure", r, prefix + segment(a, r, "new", u, session)))
-        for i in range(a.evict_count):
+        for i in range(count):
             waves[i + 1].append((f"evict_{i}", r, segment(a, r, "evict", a.evict_len, i)))
     manifest = [{"phase": phase, "routed_dp_rank": r, "input_len": len(ids),
                  "input_sha256": digest(ids)} for wave in waves for phase, r, ids in wave]
     spec = {"schema": SCHEMA, "seed": a.seed, "round": a.round, "input_len": a.input_len,
             "P": p, "G": PAGE, "U": u, "target_hit_ratio": a.hit_ratio,
             "constructed_prefix_ratio": p / a.input_len,
-            "evict_count_per_rank": a.evict_count,
-            "evict_len": a.evict_len, "token_base": a.token_base, "token_pool_size": 64,
+            "cache_reset_mode": mode,
+            "evict_count_per_rank": count,
+            "evict_len": a.evict_len if count else 0, "token_base": a.token_base, "token_pool_size": 64,
             "requests_per_dp": a.requests_per_dp,
             "cache_source": a.cache_source,
             "ranks": list(RANKS), "sampling_params": dict(SAMPLING, max_new_tokens=a.max_new_tokens),
@@ -241,6 +244,10 @@ def master_snapshot(a, report, phase, *, drained=False):
         "segments": segments,
     }
     state["snapshots"].append(snapshot)
+    require(values["master_evicted_key_count"] == 0, f"{phase}: L3 eviction detected")
+    if a.expected_l3_bytes is not None:
+        require(values["master_total_capacity_bytes"] == a.expected_l3_bytes,
+                f"{phase}: unexpected L3 capacity")
     return snapshot
 
 
@@ -417,7 +424,14 @@ def inspect_server(raw, a):
         if a.cache_source == "storage":
             require(storage.get("enabled") is True and type(storage.get("idle")) is bool,
                     f"DP {r}: missing Mooncake storage backup status")
-        ranks[r] = {"rank": r, "l1_capacity": cap, "host_capacity": host,
+        ranks[r] = {"rank": r,
+                    "flush_epoch": l2.get("flush_epoch"),
+                    "l1_free_tokens": l2.get("l1_free_tokens"),
+                    "host_free_tokens": l2.get("host_free_tokens"),
+                    "prefetch_tokens_occupied": l2.get("prefetch_tokens_occupied"),
+                    "prefetch_capacity_limit": l2.get("prefetch_capacity_limit"),
+                    "diag_enabled": l2.get("prefetch_diagnostics") is not None,
+                    "l1_capacity": cap, "host_capacity": host,
                     "write_drained": l2["write_drained"],
                     "storage_idle": storage_idle,
                     "storage_backup": storage}
@@ -427,6 +441,7 @@ def inspect_server(raw, a):
     require(isinstance(version, str) and version.strip(), "missing SGLang version")
     cfg.update(version=version, max_req_input_len=raw["max_req_input_len"],
                capacities=[[row["l1_capacity"], row["host_capacity"]] for row in rows])
+    cfg["prefetch_diag_enabled"] = [row["diag_enabled"] for row in rows]
     return cfg, rows
 
 
@@ -436,11 +451,20 @@ def admit(a, report):
     init_master_metrics(raw, a, report)
     report["server"] = cfg  # allowlisted, never save raw server_info (can contain secrets)
     p = report["workload"]["P"]
-    require(positive_int(cfg["max_req_input_len"]) and max(a.input_len, a.evict_len) < cfg["max_req_input_len"],
+    flush = a.cache_reset_mode == "flush"
+    longest = a.input_len if flush else max(a.input_len, a.evict_len)
+    require(positive_int(cfg["max_req_input_len"]) and longest < cfg["max_req_input_len"],
             "input length exceeds reported serving limit")
     eviction = a.evict_count * a.evict_len
     for row in rows:
-        if a.cache_source == "storage":
+        if a.require_prefetch_diag:
+            require(row["diag_enabled"], f"DP {row['rank']}: enable SGLANG_HICACHE_PREFETCH_DIAG=1")
+        if flush:
+            require(row["host_capacity"] >= a.input_len, "L2 cannot stage a full request")
+            require(all(type(row[k]) is int for k in
+                        ("flush_epoch", "host_free_tokens", "l1_free_tokens", "prefetch_tokens_occupied")),
+                    "flush requires current server with per-DP reset evidence")
+        elif a.cache_source == "storage":
             # L3 mode must evict the target from both local tiers while leaving
             # the remote Mooncake copy intact. This is a conservative floor.
             require(eviction >= row["l1_capacity"] + row["host_capacity"],
@@ -476,7 +500,10 @@ def admit(a, report):
                 "hicache_nic_traffic_class", "enable_hicache_l3_rdma_qos", "static_prio",
                 "capacities", "max_req_input_len")
     pair_cfg = {k: v for k, v in cfg.items() if k not in ARM_KEYS}
-    report["pair_fingerprint"] = digest([pair_cfg, report["model"], texts, report["workload_sha256"]])
+    report["pair_fingerprint"] = digest([
+        pair_cfg, report["model"], texts, report["workload_sha256"],
+        report["collection"], report.get("storage_master", {}).get("metrics_url"),
+    ])
     if a.arm != "default":
         with open(a.paired_default, encoding="utf-8") as f:
             baseline = json.load(f)
@@ -527,6 +554,8 @@ def barrier(a, cfg, report, label):
         entry.update(ranks=[dict(row, active_requests=active[row["rank"]]) for row in rows],
                      elapsed_s=time.monotonic() - start)
         storage_idle = all(row["storage_idle"] for row in rows)
+        if a.cache_reset_mode == "flush":
+            storage_idle = storage_idle and all(row["prefetch_tokens_occupied"] == 0 for row in rows)
         if (time.monotonic() <= end and not any(active.values())
                 and all(row["write_drained"] for row in rows)
                 and (a.cache_source != "storage" or storage_idle)):
@@ -573,6 +602,7 @@ def check_meta(meta, row, ids_len, expected_tokens, cache_source, expected_new_t
     cache = {"host": counts.get("host"), "device": counts.get("device"),
              "storage": counts.get("storage", 0), "total": total}
     row.update(cache=cache, expected_cache=want, dp_rank=meta.get("dp_rank"),
+               request_id=meta.get("id"),
                prompt_tokens=meta.get("prompt_tokens"), completion_tokens=meta.get("completion_tokens"),
                finish_reason=meta.get("finish_reason"))
     row["cache_pass"] = all(type(cache[k]) is int and cache[k] == v for k, v in want.items())
@@ -590,15 +620,15 @@ def send_one(a, spec, job, row, gate):
     row.update(status="failed", ttft_ms=None, tpot_ms=None, cache=None, cache_pass=None, error=None)
     meta = {}
     try:
-        sampling = dict(SAMPLING, max_new_tokens=a.max_new_tokens)
+        sampling = dict(SAMPLING, max_new_tokens=a.max_new_tokens if measure else 1)
         data = encoded({"input_ids": ids, "routed_dp_rank": rank, "stream": measure, "sampling_params": sampling})
         gate.wait(timeout=a.timeout)
         start = row["start_monotonic_s"] = time.perf_counter()
         with open_http(a, "/generate", data) as res:
+            first_token_ts = None
             if measure:
                 require(res.headers.get_content_type() == "text/event-stream", "expected /generate SSE")
                 done = False
-                first_token_ts = None
                 for ts, payload in events(res, start + a.timeout):
                     if payload == b"[DONE]":
                         done = True
@@ -661,6 +691,59 @@ def start_profile(a, report):
                          "mode": "nsys" if a.nsys else "kineto"}
 
 
+def flush_local(a, report, cfg):
+    """One administrative reset after the fill barrier. Never clear L3."""
+    snapshots = report["storage_master"]["snapshots"]
+    pre, fill = snapshots[0], snapshots[-1]
+    before = report["barriers"][-1]
+    require(fill["phase"] == before["after"] == "fill" and before["passed"],
+            "flush requires drained fill")
+    for key in ("master_key_count", "master_allocated_bytes"):
+        require(fill["metrics"][key] > pre["metrics"][key], f"no fill growth: {key}")
+    evidence = report["flush"] = {"passed": False}
+    body = post_text(a, "/flush_cache", {}, timeout=a.barrier_timeout)
+    evidence["response"] = body[:200]
+    require(body.startswith("Cache flushed."), "flush not acknowledged")
+    barrier(a, cfg, report, "flush")
+    after = master_snapshot(a, report, "flush", drained=True)
+    validate_flush(before["ranks"], report["barriers"][-1]["ranks"], fill, after)
+    evidence["passed"] = True
+
+
+def validate_flush(before, after, fill, flushed):
+    for rows in (before, after):
+        require([r["rank"] for r in rows] == list(RANKS), "missing DP flush evidence")
+    for prev, now in zip(before, after):
+        require(now["flush_epoch"] == prev["flush_epoch"] + 1
+                and now["host_free_tokens"] == now["host_capacity"]
+                and now["l1_free_tokens"] >= now["l1_capacity"]
+                and now["prefetch_tokens_occupied"] == 0,
+                f"DP {now['rank']}: incomplete local reset")
+    for key in (*MASTER_GAUGE_KEYS, "master_batch_put_end_items_total"):
+        require(fill["metrics"][key] == flushed["metrics"][key],
+                f"L3 changed across flush: {key}")
+    require(fill["segments"] == flushed["segments"], "L3 segments changed across flush")
+
+
+def collect_diagnostics(a, report):
+    # Outside the timed window. Preserve evidence even on a failed measurement.
+    states = server_info(a, timeout=min(15, a.timeout))["internal_states"]
+    diag = {}
+    for st in states:
+        l2 = st["hicache_l2"]
+        history = l2.get("prefetch_diagnostics")
+        if history is not None:
+            diag[str(l2["dp_rank"])] = history
+    report["prefetch_diagnostics"] = diag
+    if a.require_prefetch_diag:
+        require(set(diag) == {str(r) for r in RANKS}, "missing DP diagnostics")
+        for row in report["requests"]:
+            if row["phase"] == "measure" and row["status"] == "passed":
+                rid = row.get("request_id")
+                require(rid and any(event["request_id"] == rid for event in diag[str(row["dp_rank"])]),
+                        f"missing prefetch diagnostic for {rid}")
+
+
 def run(a, report, waves):
     cfg = admit(a, report)
     barrier(a, cfg, report, "preflight")
@@ -668,12 +751,24 @@ def run(a, report, waves):
     try:
         _run_waves(a, report, waves, cfg)
     finally:
+        failed = sys.exc_info()[0] is not None
+        errors = []
         if (a.profile_dir and isinstance(report.get("profile"), dict)
                 and report["profile"].get("started")):
             try:
                 post_text(a, "/stop_profile", {}, timeout=180)
-            finally:
                 report["profile"]["stopped"] = True
+            except Exception as exc:
+                errors.append(f"stop_profile: {exc}")
+        if any(cfg["prefetch_diag_enabled"]):
+            try:
+                collect_diagnostics(a, report)
+            except Exception as exc:
+                errors.append(f"diagnostics: {exc}")
+        if errors:
+            report["collection_errors"] = errors
+            if not failed:
+                raise ValueError("; ".join(errors))
 
 
 def run_rolling_wave(a, spec, wave, rows, workers):
@@ -807,6 +902,8 @@ def _run_waves(a, report, waves, cfg):
                 validate_fill_put(report)
             require(all(row["status"] == "passed" for row in rows),
                     "; ".join(f"{row['phase']}:DP{row['routed_dp_rank']} {row['error']}" for row in rows if row["error"]))
+            if wi == 0 and a.cache_reset_mode == "flush":
+                flush_local(a, report, cfg)
     assert cursor == len(report["requests"])
 
 
@@ -831,6 +928,12 @@ def main(argv=None):
     parser.add_argument("--max-new-tokens", type=int, default=1, help="每请求输出 token 数；>1 时才计算 TPOT，正式 goodput 不应使用 1")
     parser.add_argument("--prefix-len", type=int, help="覆盖默认 95% 的历史前缀长度；必须为 64 的倍数，用于 98% 等对照")
     parser.add_argument("--hit-ratio", type=float, help="按目标命中率向上对齐 prefix 到 64 的倍数；与 --prefix-len 互斥，例如 0.98")
+    parser.add_argument("--cache-reset-mode", choices=("eviction", "flush"), default="eviction",
+                        help="flush: storage only, reset dedicated server after drained fill")
+    parser.add_argument("--require-prefetch-diag", action="store_true",
+                        help="require SGLANG_HICACHE_PREFETCH_DIAG=1 on all DPs")
+    parser.add_argument("--expected-l3-bytes", type=int, help="verify capacity in every Master snapshot")
+    parser.add_argument("--run-tag", default=os.environ.get("TAG"), help="unique artifact tag")
     parser.add_argument("--evict-count", type=int, default=4, help="每个 DP 的驱逐请求数")
     parser.add_argument("--evict-len", type=int, default=16384, help="每次驱逐的页对齐 token 数")
     parser.add_argument("--token-base", type=int, default=16, help="64 个连续合成 ID；实跑验证服务端普通词表")
@@ -845,6 +948,11 @@ def main(argv=None):
     parser.add_argument("--profile-dir", help="T3：仅对正式波次采集 CPU/GPU profile 到该目录（两机各看自己的目录）；默认关闭，避免污染 TTFT")
     parser.add_argument("--nsys", action="store_true", help="与 --profile-dir 联用：仅触发 cudaProfilerStart/Stop，配合 NSYS=1 启动，避免 Kineto 大文件")
     a = parser.parse_args(argv)
+    if a.expected_l3_bytes is not None and (
+            a.expected_l3_bytes <= 0 or a.cache_source != "storage"):
+        parser.error("--expected-l3-bytes requires positive capacity and --cache-source storage")
+    if a.cache_reset_mode == "flush" and a.cache_source != "storage":
+        parser.error("flush requires --cache-source storage")
     if a.run:
         if any(x is None for x in (a.arm, a.seed, a.input_len, a.base_url, a.output)):
             parser.error("--run requires explicit --arm --seed --input-len --base-url --output")
@@ -891,8 +999,10 @@ def main(argv=None):
         parser.error("--input-len must be a multiple of 64 greater than 64")
     if not 1 <= a.max_new_tokens <= 65536:
         parser.error("--max-new-tokens must be in [1,65536]")
-    if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 < a.evict_count <= 64 and
-            64 <= a.evict_len <= 131072 and a.evict_len % PAGE == 0 and 0 <= a.token_base <= 2**30 and
+    if a.cache_reset_mode == "eviction" and not (
+            0 < a.evict_count <= 64 and 64 <= a.evict_len <= 131072 and a.evict_len % PAGE == 0):
+        parser.error("invalid eviction dimensions")
+    if not (0 <= a.seed < 2**64 and 0 <= a.round < 2**32 and 0 <= a.token_base <= 2**30 and
             a.timeout > 0 and a.barrier_timeout > 0 and 1 <= a.requests_per_dp <= 8):
         parser.error("invalid seed/round, requests-per-dp, eviction dimensions, token base, or timeout")
     if (a.prefix_len is not None and
@@ -904,9 +1014,15 @@ def main(argv=None):
         parser.exit(2, f"cannot exclusively create output: {exc}\n")
     with out as f:
         waves, spec = workload(a)
-        report = {"schema": SCHEMA, "arm": a.arm, "status": "dry_run", "workload": spec,
+        report = {"schema": SCHEMA, "arm": a.arm, "run_tag": a.run_tag, "status": "dry_run", "workload": spec,
                   "workload_sha256": digest(spec), "traffic": "synthetic input IDs, not natural language",
                   "profile": "disabled; latency-only pilot", "failure_reason": None}
+        report["collection"] = {
+            "topology": os.environ.get("TOPOLOGY"),
+            "expected_l3_bytes": a.expected_l3_bytes,
+            "read_diag": os.environ.get("READ_DIAG"),
+            "nsys": a.nsys,
+        }
         if a.run:
             report.update(status="failed", requests=[dict(q, status="not_sent") for q in spec["requests"]], barriers=[])
             try:

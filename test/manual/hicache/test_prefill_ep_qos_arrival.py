@@ -7,6 +7,7 @@ from pathlib import Path
 import statistics
 import types
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -181,6 +182,19 @@ class TestStaticAndOutputTokens(unittest.TestCase):
     def test_compute_tpot_only_for_multiple_tokens(self):
         self.assertIsNone(pilot.compute_tpot(1.0, 2.0, 1))
         self.assertAlmostEqual(pilot.compute_tpot(1.0, 1.4, 4), 400 / 3)
+
+    def test_non_measure_request_uses_single_token_without_first_token_ts(self):
+        response = io.BytesIO(json.dumps({"meta_info": {"dp_rank": 0}}).encode())
+        gate = types.SimpleNamespace(wait=lambda timeout: None)
+        row = {"routed_dp_rank": 0}
+        spec = {"P": 0, "cache_source": "storage"}
+        with patch.object(pilot, "open_http", return_value=response) as open_mock, \
+                patch.object(pilot, "check_meta", side_effect=lambda *args: None):
+            pilot.send_one(args(timeout=1, max_new_tokens=8), spec, ("fill", 0, [1, 2, 3]), row, gate)
+        self.assertEqual(row["status"], "passed", row)
+        self.assertIsNone(row["tpot_ms"])
+        request = json.loads(open_mock.call_args.args[2].decode())
+        self.assertEqual(request["sampling_params"]["max_new_tokens"], 1)
 
     def test_cache_validation_accepts_configured_output_length(self):
         row = {"routed_dp_rank": 0}
