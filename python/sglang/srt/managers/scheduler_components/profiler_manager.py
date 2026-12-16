@@ -353,6 +353,10 @@ class SchedulerProfilerManager:
 
         merge_message = self._merge_profile_traces()
 
+        if os.getenv("QOS_P1_AUDIT") == "1":
+            from sglang.srt.mem_cache.l3_rdma_qos import read_group_snapshot
+
+            logger.info("P1END tp=%s stats=%s", self.ps.tp_rank, read_group_snapshot())
         logger.info(
             "Profiling done. Traces are saved to: %s%s",
             self.torch_profiler_output_dir,

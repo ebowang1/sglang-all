@@ -161,6 +161,19 @@ def register_engine_rules_for_owner(shared_engine, owner, rules):
         _replace_rule_groups(shared_engine, groups)
 
 
+def read_group_snapshot():
+    """Read counters only at profile boundaries, outside the request path."""
+    with _lock:
+        return {
+            gpu: {
+                **shared.engine.l3_read_group_stats(),
+                "watcher_errors": shared.engine.pause_watcher_errors(),
+            }
+            for gpu, shared in _engines.items()
+            if hasattr(shared.engine, "l3_read_group_stats")
+        }
+
+
 def watcher_errors(gpu_id: int) -> int:
     with _lock:
         engine = _engines.get(gpu_id)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 
+_TRACE_EP_QOS = os.getenv("QOS_P1_AUDIT") == "1"
 _ENABLE_METRICS_DP_ATTENTION = envs.SGLANG_ENABLE_METRICS_DP_ATTENTION.get()
 
 
@@ -237,6 +239,15 @@ def prepare_mlp_sync_batch_raw(
             ep_qos_eligible = eligible_ep_collective(modes, ForwardMode)
             all_extend_in_batch = ForwardMode.EXTEND in modes and all(
                 mode in (ForwardMode.EXTEND, ForwardMode.IDLE) for mode in modes
+            )
+        if _TRACE_EP_QOS and mlp_sync_info.is_extend_in_batch:
+            vector = ",".join(ForwardMode(m).name for m in tbo_info[:, 1].tolist())
+            os.write(
+                2,
+                (
+                    f"P1DP {os.getpid()} modes={vector} "
+                    f"eligible={int(ep_qos_eligible)} tokens={mlp_sync_info.global_num_tokens}\n"
+                ).encode(),
             )
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(tbo_info)
