@@ -7,6 +7,7 @@ already queued copy on another stream can still reference it after a forward.
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 
+_DATA_WINDOW = os.environ.get("QOS_EP_WINDOW", "outer") == "data"
 _signals: dict[int, HiCacheQosSignal] = {}
 _init_lock = Lock()
 _forward_signal: ContextVar[HiCacheQosSignal | None] = ContextVar(
@@ -113,6 +115,11 @@ def prefill_forward_scope(device) -> Iterator[None]:
             signal.release_reads()
 
 
+def prearm_read_window(signal) -> None:
+    if signal is not None and not _DATA_WINDOW:
+        signal.arm_reads()
+
+
 def active_signal() -> HiCacheQosSignal | None:
     return _forward_signal.get()
 
@@ -133,6 +140,18 @@ def communication_window(signal: HiCacheQosSignal) -> Iterator[None]:
 
 def run_with_completion(signal, previous_event, capture_event, operation, *args):
     """Order an async DeepEP op returning ``(*outputs, completion_event)``."""
+    if _DATA_WINDOW:
+        # The native marker runs on the communication stream *after* notify.
+        # Preserve the producer dependency and join the event after release.
+        from deep_ep_cpp import set_data_window
+
+        set_data_window(*signal.data_window_args())
+        try:
+            result = operation(*args, previous_event if previous_event is not None else capture_event())
+            result[-1].current_stream_wait()
+            return result
+        finally:
+            set_data_window(0, 0, 0)
     if previous_event is not None:
         previous_event.current_stream_wait()
     with communication_window(signal):

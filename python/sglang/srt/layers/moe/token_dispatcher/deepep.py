@@ -27,7 +27,11 @@ from sglang.srt.layers.moe.utils import (
     get_deepep_output_dtype,
     is_tbo_enabled,
 )
-from sglang.srt.mem_cache.prefill_ep_qos import active_signal, run_with_completion
+from sglang.srt.mem_cache.prefill_ep_qos import (
+    active_signal,
+    prearm_read_window,
+    run_with_completion,
+)
 from sglang.srt.utils import (
     get_bool_env_var,
     get_cuda_version,
@@ -483,8 +487,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
     ):
         # Pre-arm only L3 reads. Local copy pause still starts in dispatch_b.
         signal = active_signal() if self.async_finish else None
-        if signal is not None:
-            signal.arm_reads()
+        prearm_read_window(signal)
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and self.use_fp8:
@@ -622,8 +625,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             raise NotImplementedError()  # triton runner was supported but it's temporarily disabled
 
         signal = active_signal() if self.async_finish else None
-        if signal is not None:
-            signal.arm_reads()
+        prearm_read_window(signal)
         previous_event = Buffer.capture() if self.async_finish else None
         return output, previous_event
 

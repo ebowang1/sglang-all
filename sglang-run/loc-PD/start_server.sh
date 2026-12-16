@@ -9,6 +9,10 @@ NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|static|uniq|hnd|rdma|bo
 [[ $# -le 2 && "$NODE_RANK" =~ ^[01]$ ]] || fail 'expected node-rank 0 or 1 and optional experiment arm'
 arm="${2:-}"
 case "$arm" in ''|default|static|uniq|hnd|rdma|both) ;; *) fail 'arm must be default, static, uniq, hnd, rdma or both';; esac
+case "${QOS_EP_WINDOW:-outer}" in
+    outer|data) ;;
+    *) fail 'QOS_EP_WINDOW must be outer or data' ;;
+esac
 cache_source="${CACHE_SOURCE:-host}"
 case "$cache_source" in host|storage) ;; *) fail 'CACHE_SOURCE must be host or storage';; esac
 if [[ "$arm" == rdma || "$arm" == both || "$arm" == static ]]; then
@@ -139,6 +143,9 @@ if [[ -n "$arm" ]]; then
     [[ -z "${apps//[[:space:]]/}" ]] || fail 'GPU compute clients present; no processes were stopped'
     [[ -r "$MODEL/config.json" ]] || fail "missing $MODEL/config.json"
     export PYTHONPATH="$repo/python${PYTHONPATH:+:$PYTHONPATH}"
+    if [[ "${QOS_EP_WINDOW:-outer}" == data ]]; then
+        python -c 'import torch,deep_ep_cpp as d; print("[start] data window extension",d.__file__); getattr(d,"set_data_window")(0,0,0)'
+    fi
     build=$(python - "$repo/python/sglang" <<'PY'
 import hashlib
 import importlib.util

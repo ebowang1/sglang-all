@@ -120,6 +120,14 @@ class HiCacheQosSignal:
                     ),
                 )
 
+    def data_window_args(self):
+        """Device aliases only. DeepEP publishes both edges on its own stream."""
+        if self._read_armed:
+            raise RuntimeError("Cannot mix early pause with a data window")
+        self._read_epoch = (self._read_epoch % 0xFFFFFFFF) + 1
+        group = self.read_group.device_address if self.read_group is not None else 0
+        return self._address, group, self._read_epoch
+
     def arm_reads(self):
         if self.read_group is None or self._read_armed:
             return
