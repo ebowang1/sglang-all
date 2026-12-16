@@ -66,7 +66,7 @@ class TestDecodePdCredit(unittest.TestCase):
             self.controller,
             "decode-a:2345",
             grant_bytes=1024,
-            valid_for_ms=1000,
+            valid_for_ms=100000,
             poll_interval=0.0001,
         )
         self.credit.start()
@@ -101,6 +101,21 @@ class TestDecodePdCredit(unittest.TestCase):
     def test_refresh_lease(self):
         self.credit.refresh_lease()
         self.assertEqual(len(self.controller.grants), 2)
+
+    def test_auto_refresh_prevents_lease_expiry(self):
+        controller = FakeController()
+        credit = self.module.DecodePdCredit(
+            controller,
+            "decode-b:3456",
+            grant_bytes=1024,
+            valid_for_ms=50,
+            poll_interval=0.0001,
+        )
+        credit.start()
+        try:
+            wait_until(lambda: len(controller.grants) >= 3)
+        finally:
+            credit.close()
 
     def test_event_error_is_fail_open(self):
         step = self.credit.enter_forward()

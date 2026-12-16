@@ -40,6 +40,8 @@ class DecodePdCredit:
         self._blocked = False
         self._closed = False
         self._completions = queue.Queue()
+        self._refresh_stop = threading.Event()
+        self._lease_refresher = None
         self._watcher = threading.Thread(
             target=self._watch_completions,
             name="DecodePdCreditCompletion",
@@ -54,6 +56,13 @@ class DecodePdCredit:
         with self._lock:
             self._blocked = True
             self._sync_block_state()
+        if self._lease_refresher is None:
+            self._lease_refresher = threading.Thread(
+                target=self._lease_refresh_loop,
+                name="DecodePdCreditLease",
+                daemon=True,
+            )
+            self._lease_refresher.start()
 
     def _new_step(self):
         self._next_step += 1
@@ -111,12 +120,32 @@ class DecodePdCredit:
                     self.session_id, self.grant_bytes, self.valid_for_ms
                 )
 
+    def _lease_refresh_loop(self):
+        interval = self.valid_for_ms / 3000.0
+        while not self._refresh_stop.wait(interval):
+            try:
+                self.refresh_lease()
+            except Exception as exc:
+                logger.warning("Decode PD credit lease refresh failed: %s", exc)
+
     def _sync_block_state(self):
         should_block = bool(self._forward_steps or self._swap_out_steps)
         if should_block and not self._blocked:
+            logger.info(
+                "Decode PD credit REVOKE: target=%s forward=%s swap_out=%s",
+                self.session_id,
+                len(self._forward_steps),
+                len(self._swap_out_steps),
+            )
             self.controller.revoke(self.session_id)
             self._blocked = True
         elif not should_block and self._blocked:
+            logger.info(
+                "Decode PD credit GRANT: target=%s bytes=%s valid_ms=%s",
+                self.session_id,
+                self.grant_bytes,
+                self.valid_for_ms,
+            )
             self.controller.grant(
                 self.session_id, self.grant_bytes, self.valid_for_ms
             )
@@ -157,7 +186,10 @@ class DecodePdCredit:
             if self._closed:
                 return
             self._closed = True
+            self._refresh_stop.set()
             self._completions.put(("stop", None, None))
+        if self._lease_refresher is not None:
+            self._lease_refresher.join()
         self._watcher.join()
         self.controller.close()
 
