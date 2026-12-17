@@ -61,6 +61,10 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
     devices = [f"mlx5_bond_{k}" for k in range(1, 9)]
     env.update(PYTHONPATH=os.pathsep.join(filter(None, (str(c.REPO / "python"), c.LIB_ROOTS))),
                LD_PRELOAD="/usr/local/nvshmem/lib/libnvshmem_host.so.3",
+               # Only bond1 routes TCP bootstrap between these hosts. The other
+               # bonds are RoCE data paths and must not be auto-selected here.
+               NCCL_SOCKET_IFNAME="=bond1", GLOO_SOCKET_IFNAME="bond1",
+               NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME="bond1",
                NVSHMEM_ENABLE_NIC_PE_MAPPING="0", NVSHMEM_HCA_LIST=",".join(d+":1" for d in devices),
                NCCL_IB_HCA=",".join(devices), NVSHMEM_IB_GID_INDEX="3", NCCL_IB_GID_INDEX="3",
                SGLANG_NUMA_BIND_V2=c.NUMA, MC_LOG_RDMA_READ_TIMING="0",

@@ -215,6 +215,8 @@ class Trace(unittest.TestCase):
                 env, args = ctl.plan(node, role, "test")
                 self.assertEqual(args[0], "nsys")
                 self.assertEqual(env["SGLANG_PD_TIMELINE"], "1")
+                self.assertEqual(env["NCCL_SOCKET_IFNAME"], "=bond1")
+                self.assertEqual(env["NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME"], "bond1")
                 self.assertNotIn("--pd-write-wqe-limit", args)
                 self.assertIn("--stream-interval", args)
                 if role == "decode":
