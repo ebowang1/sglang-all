@@ -9,6 +9,7 @@ import time
 
 import pd_config as c
 import pd_preflight as checks
+import pd_mixed as mixed
 from pd_workload import (RANKS, SAMPLING, compute_tpot, digest, events, full_local_or_storage,
                          poisson_arrivals, require, validate_fill_put, validate_flush,
                          verify_prefetch_evidence, wave_summary, workload)
@@ -20,8 +21,9 @@ def options(argv=None):
     modes.add_argument("--dry-run", action="store_true")
     modes.add_argument("--check", action="store_true", help="Read-only service admission")
     modes.add_argument("--run", action="store_true", help="Fill, flush P and measure once")
-    parser.add_argument("--input-len", type=int, default=131072)
-    parser.add_argument("--paired-bounded", help="verified limit-only JSON, required for full --run")
+    parser.add_argument("--input-len", type=int, default=65536 if c.MAIN else 131072)
+    parser.add_argument("--paired-default", help="native Default JSON, for PD_MAIN full --run only")
+    parser.add_argument("--paired-bounded", help="limit-only JSON for the legacy Poisson full run")
     parser.add_argument("--poisson-rate", type=float, choices=(0.5, 1, 1.5, 2), default=2.0)
     parser.add_argument("--requests-per-dp", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--max-inflight", type=int, default=1)
@@ -32,8 +34,16 @@ def options(argv=None):
     parser.add_argument("--token-base", type=int, default=16)
     parser.set_defaults(seed=1, round=0, hit_ratio=0.98, cache_source="storage",
                         dp_offsets_ms=[0, 167, 333, 500])
+    if c.MAIN:
+        parser.set_defaults(max_new_tokens=376, max_inflight=2, requests_per_dp=4,
+                            poisson_rate=None)
     a = parser.parse_args(argv)
-    if bool(a.paired_bounded) != (a.run and c.FULL):
+    if c.MAIN:
+        try:
+            mixed.configure(a)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif a.paired_default or bool(a.paired_bounded) != (a.run and c.FULL):
         parser.error("--paired-bounded is required only for full --run")
     if a.input_len not in [n*1024 for n in (64, 80, 96, 112, 128, 160)]:
         parser.error("input length is not on the PD grid")
@@ -51,14 +61,17 @@ def cache(meta):
     return dict(total=total, **{k: details.get(k, 0) for k in ("device", "host", "storage")})
 
 
-def send(a, job, row, gate=None):
+def send(a, job, row, gate=None, trigger=None):
     phase, rank, ids = job
     measure = phase == "measure"
-    wanted = a.max_new_tokens if measure else 1
+    wanted = row.get("output_target", a.max_new_tokens if measure else 1)
     body = dict(rid=row["request_id"], pd_batch=a.batch, input_ids=ids, routed_dp_rank=rank,
                 sampling_params=dict(SAMPLING, max_new_tokens=wanted), stream=True)
     first = last = receipt = None
     meta = {}
+    count = 0
+    if c.MAIN and measure:
+        row["token_events"] = []
     row.update(status="failed", ttft_ms=None, tpot_ms=None)
     try:
         if gate:
@@ -76,13 +89,27 @@ def send(a, job, row, gate=None):
                     receipt = event["pd_receipt"]
                     continue
                 meta.update(event["meta_info"])
-                if meta.get("completion_tokens", 0) or event.get("output_ids"):
+                advance = meta.get("completion_tokens", 0)
+                if c.MAIN and measure:
+                    require(type(advance) is int and count <= advance <= wanted,
+                            "invalid cumulative completion_tokens")
+                    if advance == count:
+                        continue
+                    count = advance
+                    row["token_events"].append([advance, ts, event["meta_info"].get("pd_emit_s")])
+                    if trigger:
+                        trigger.advance(row, count, ts)
+                if advance or event.get("output_ids"):
                     first = first or ts
                     last = ts
             else:
                 raise ValueError("unterminated SSE")
         require(first and last and receipt, "missing token or Prefill receipt")
         p = receipt["prefill"]
+        if c.MAIN and measure:
+            row.update(prefill_timing=p.get("pd_timing"), decode_timing=meta.get("pd_timing"),
+                       client_first_s=first, arrival_late_ms=(start-row["scheduled_start_monotonic_s"])*1000,
+                       e2e_ms=(last-start)*1000, receipt_done_s=time.perf_counter())
         row.update(bootstrap_room=receipt["room"], dp_rank=p["dp_rank"],
                    decode_dp_rank=meta["dp_rank"], cache=cache(p), decode_cache=cache(meta),
                    prompt_tokens=meta["prompt_tokens"], completion_tokens=meta["completion_tokens"],
@@ -156,7 +183,13 @@ def pilot(a, report, waves):
                                      q["phase"] == "measure" else 0) for q in w["requests"]]
     fill, measure = rows[:len(waves[0])], rows[len(waves[0]):]
     report["stage"] = "fill"
-    wave(a, waves[0], fill, False)
+    if c.MAIN:
+        # Each cold fill round reserves at most one long context per DP.
+        for slot in range(4):
+            wave(a, waves[0][slot::4], fill[slot::4], False)
+            require(all(r["status"]=="passed" for r in fill[slot::4]), "fill round failed")
+    else:
+        wave(a, waves[0], fill, False)
     require(all(r["status"] == "passed" for r in fill), "fill failed, see requests")
     before = checks.drain(a, report, "fill")
     filled = checks.master("fill", report=report)
@@ -177,7 +210,11 @@ def pilot(a, report, waves):
     validate_flush(before, after, filled, flushed)
     report["flush"]["passed"] = True
     report["stage"] = "measure"
-    wave(a, waves[1], measure, True)
+    if c.MAIN:
+        with mixed.profile(report):
+            mixed.burst(a, waves[1], measure, report, send)
+    else:
+        wave(a, waves[1], measure, True)
     report["wave"] = wave_summary(measure)
     checks.drain(a, report, "measure")
     checks.master("measure", report=report)
@@ -195,6 +232,8 @@ def pilot(a, report, waves):
         verify_signals(report)
     report["status"] = "diagnostic_only" if a.verify_prefetch else "passed"
     report["stage"] = "complete"
+    if c.MAIN:
+        mixed.validated_rows(report)
 
 
 def verify_signals(report):
@@ -222,7 +261,9 @@ def verify_signals(report):
 def main(argv=None):
     a = options(argv)
     waves, spec = workload(a)
-    report = dict(schema="pd-core/v2", arm=c.ARM, decode_mode="hbm", batch=a.batch,
+    if c.MAIN:
+        mixed.annotate(spec)
+    report = dict(schema=mixed.SCHEMA if c.MAIN else "pd-core/v2", arm=c.ARM, decode_mode="hbm", batch=a.batch,
                   settings=c.SETTINGS, workload=spec, workload_sha256=digest(spec),
                   validation="prefetch" if a.verify_prefetch else "strict",
                   barriers=[], storage_master={"snapshots": []}, status="dry_run", stage="admission")

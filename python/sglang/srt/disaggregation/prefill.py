@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import time
 from array import array
 from collections import deque
 from http import HTTPStatus
@@ -1026,6 +1028,9 @@ class SchedulerDisaggregationPrefillMixin:
         page_indices = kv_to_page_indices(kv_indices, page_size)
         if not req.disagg_kv_sender.should_send_kv_chunk(len(page_indices), last_chunk):
             return
+        if (os.getenv("SGLANG_PD_MAIN") == "1" and len(page_indices)
+                and not req.time_stats.pd_first_chunk):
+            req.time_stats.pd_first_chunk = time.perf_counter()
         req.disagg_kv_sender.send(page_indices, state_indices)
         req.start_send_idx = end_idx
 

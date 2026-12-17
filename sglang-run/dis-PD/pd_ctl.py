@@ -33,7 +33,7 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
     py = str(c.VENV / "bin/python")
     tag = {"qos_build": build, "pd_batch": batch, "pd_config": c.CONFIG_ID,
            "pd_scripts": c.SCRIPT_ID, "pd_model": model_hash}
-    if c.BOUNDED:
+    if c.BOUNDED or c.MAIN:
         tag["pd_native"] = native
     env = {"PD_BATCH": batch, "PD_COMPONENT": part, "PYTHONDONTWRITEBYTECODE": "1"}
     if part == "master":
@@ -69,7 +69,7 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
     args = [py, "-m", "sglang.launch_server", "--model-path", c.MODEL, "--trust-remote-code",
             "--tp-size", "16", "--dp-size", "4", "--ep-size", "16", "--enable-dp-attention",
             "--moe-a2a-backend", "deepep", "--deepep-mode",
-            "low_latency" if c.BOUNDED and part == "decode" else "auto",
+            "low_latency" if (c.BOUNDED or c.MAIN) and part == "decode" else "auto",
             "--attention-backend", "dsa",
             "--nnodes", "2", "--node-rank", str(rank),
             "--dist-init-addr", f"{c.HEAD[part]}:{c.DIST}", "--disaggregation-mode", part,
@@ -81,6 +81,16 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
             "--max-running-requests", "128", "--host", "0.0.0.0", "--port", str(c.PORT[part])]
     if c.LIB_DIRS:
         env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (c.LIB_DIRS, os.getenv("LD_LIBRARY_PATH"))))
+    if c.MAIN:
+        args += ["--stream-interval", "1"]
+        env.update(SGLANG_PD_MAIN="1", RDMAV_FORK_SAFE="1")
+        if c.TRACE:
+            out = c.ROOT / batch / node
+            env["SGLANG_PD_TIMELINE"] = "1"
+            args = ["nsys", "profile", "--trace=cuda,nvtx", "--sample=none",
+                    "--cpuctxsw=none", "--capture-range=cudaProfilerApi",
+                    "--capture-range-end=stop", "--cuda-graph-trace=node",
+                    "--output="+str(out/"measure"), *args]
     if c.BOUNDED:
         env.update(RDMAV_FORK_SAFE="1", PD_SIGNAL_GID=str(c.GID))
         args += ["--pd-write-wqe-limit", str(c.WRITE_LIMIT)]
@@ -138,7 +148,7 @@ def local_check(node, part=None):
         require(state.is_file() and "ACTIVE" in state.read_text(), f"IB port not active: {card}")
     # Report the actual runtime extension, not just the Mooncake source version.
     probe = "import mooncake.engine as m; import json; paths = dict(engine=m.__file__); "
-    if c.BOUNDED:
+    if c.BOUNDED or c.MAIN:
         probe += ("from mooncake.engine import PdSignalLink, PdSignalPublisher; "
                   "getattr(m.TransferEngine, 'register_pd_write_target'); "
                   "getattr(m.TransferEngine, 'configure_l3_read_group'); "
@@ -152,6 +162,8 @@ def local_check(node, part=None):
     paths = json.loads(subprocess.check_output(
         [str(c.VENV / "bin/python"), "-B", "-c", probe + "print(json.dumps(paths))"],
         text=True, timeout=60, env=probe_env).strip().splitlines()[-1])
+    if c.TRACE:
+        output("nsys", "--version")
     hashes = {name: c.file_sha(Path(path)) for name, path in paths.items()}
     available = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
                          if line.startswith("MemAvailable:"))) * 1024

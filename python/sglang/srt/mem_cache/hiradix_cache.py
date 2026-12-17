@@ -1517,6 +1517,12 @@ class HiRadixCache(RadixCache):
     def _finish_prefetch_diag(operation, state, completed=0, reason=None):
         row = getattr(operation, "prefetch_diag", None)
         if row is not None:
+            if os.getenv("SGLANG_PD_MAIN") == "1":
+                row["prefetch_elapsed_ms"] = (time.monotonic() - operation.start_time) * 1000
+                calls = getattr(operation, "pd_get_samples", None)
+                if calls:
+                    row["get_calls_ms"] = sum(calls)
+                    row["get_count"] = len(calls)
             row.update(
                 state=state,
                 storage_hit_length=getattr(operation, "storage_hit_length", None),

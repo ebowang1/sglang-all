@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -1285,13 +1286,21 @@ class MooncakeKVManager(CommonKVManager):
                             self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                         ):
-                            ret = self.send_kvcache(
-                                req.mooncake_session_id,
-                                kv_chunk.prefill_kv_indices,
-                                target_rank_registration_info.dst_kv_ptrs,
-                                chunked_dst_kv_indice,
-                                executor,
-                            )
+                            scope = nullcontext()
+                            if os.getenv("SGLANG_PD_TIMELINE") == "1":
+                                from torch.cuda import nvtx
+
+                                pages = len(kv_chunk.prefill_kv_indices)
+                                size = pages * sum(self.kv_args.kv_item_lens)
+                                scope = nvtx.range(f"PD_MAIN:PD:{kv_chunk.room}:{size}")
+                            with scope:
+                                ret = self.send_kvcache(
+                                    req.mooncake_session_id,
+                                    kv_chunk.prefill_kv_indices,
+                                    target_rank_registration_info.dst_kv_ptrs,
+                                    chunked_dst_kv_indice,
+                                    executor,
+                                )
                         elif (
                             self.enable_staging
                             and staging_strategy is not None

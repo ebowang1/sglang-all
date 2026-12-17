@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 # Reduce system time calls by computing time.time() based on calibrated perf_counter() values.
 global_diff_realtime_monotonic = time.time() - time.perf_counter()
+_PD_MAIN = os.getenv("SGLANG_PD_MAIN") == "1"
 
 
 def calibrate_time_diff():
@@ -586,6 +588,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     prefill_bootstrap_queue_entry_time: float = 0.0
     prefill_transfer_queue_entry_time: float = 0.0
     prefill_kv_transfer_finish_time: float = 0.0
+    pd_first_chunk: float = 0.0
+    pd_first_decode_done: float = 0.0
+    pd_first_decode_start: float = 0.0
 
     # decode node, get by time.perf_counter()
     decode_prealloc_queue_entry_time: float = 0.0
@@ -618,7 +623,10 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def __getstate__(self) -> object:
         # send to detokenizer/tokenizer
-        if not self.enable_metrics:
+        if _PD_MAIN and hasattr(self, "_pd_payload"):
+            # Detokenizer may serialize this object a second time.
+            return dict(self.__dict__, diff_realtime_monotonic=global_diff_realtime_monotonic)
+        if not self.enable_metrics and not _PD_MAIN:
             return {}
 
         state = {
@@ -627,6 +635,14 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             "prefill_finished_time": self.prefill_finished_time,
             "diff_realtime_monotonic": global_diff_realtime_monotonic,
         }
+        if _PD_MAIN:
+            stamps = {k: getattr(self, k) for k in (
+                "prefill_bootstrap_queue_entry_time", "wait_queue_entry_time",
+                "forward_entry_time", "prefill_finished_time", "pd_first_chunk",
+                "prefill_kv_transfer_finish_time", "decode_prealloc_queue_entry_time",
+                "decode_transfer_queue_entry_time", "decode_prebuilt_finish_time",
+                "pd_first_decode_start", "pd_first_decode_done")}
+            state["_pd_payload"] = dict(stamps=stamps, emit_s=time.perf_counter())
         return state
 
     def set_scheduler_recv_time(self, ts=None):
@@ -698,6 +714,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             self.trace_ctx.trace_event("retract", 1, convert_time_to_realtime_ns(ts))
 
     def reset_prefill_retry_time(self):
+        self.pd_first_chunk = 0.0
         self.wait_queue_entry_time = 0.0
         self.forward_entry_time = 0.0
         self.prefill_finished_time = 0.0
@@ -820,6 +837,8 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def set_last_decode_finish_time(self, ts=None):
         ts = ts or time.perf_counter()
+        if _PD_MAIN and not self.pd_first_decode_done:
+            self.pd_first_decode_done = ts
         last_time = self.last_decode_finish_time
         self.last_decode_finish_time = ts
 
@@ -1140,6 +1159,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def convert_to_output_meta_info(self):
         meta_data = {}
+        if _PD_MAIN and hasattr(self, "_pd_payload"):
+            meta_data["pd_timing"] = self._pd_payload["stamps"]
+            meta_data["pd_emit_s"] = self._pd_payload["emit_s"]
         if self.forward_entry_time > 0.0:
             meta_data["forward_entry_time"] = convert_time_to_realtime(
                 self.forward_entry_time
@@ -1197,7 +1219,12 @@ class EncoderReqTimeStats(ReqTimeStatsBase):
 
 
 def set_schedule_time_batch(batch: ScheduleBatch):
-    # only for tracing
+    # Keep the first dispatch time even when the next batch overlaps its completion.
+    if _PD_MAIN and batch.forward_mode.is_decode():
+        start = time.perf_counter()
+        for req in batch.reqs:
+            if not req.time_stats.pd_first_decode_start:
+                req.time_stats.pd_first_decode_start = start
     if not get_global_tracing_enabled():
         return
 

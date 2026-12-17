@@ -14,8 +14,10 @@ limitations under the License.
 """
 
 import logging
+import os
 import threading
 import time
+from contextlib import nullcontext
 from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, List, NamedTuple, Optional
 
@@ -227,6 +229,7 @@ class PrefetchOperation(StorageOperation):
         self._lock = threading.Lock()
         self._terminated_flag = False
         self.start_time = time.monotonic()
+        self.pd_get_samples = [] if os.getenv("SGLANG_PD_MAIN") == "1" else None
 
         super().__init__(host_indices, token_ids, last_hash, prefix_keys=prefix_keys)
 
@@ -974,9 +977,14 @@ class HiCacheController:
     def _page_get_zero_copy(
         self, operation, hash_values, host_indices, extra_info=None
     ):
+        samples = getattr(operation, "pd_get_samples", None)
+        if samples is not None:
+            start = time.perf_counter()
         results = self.storage_backend.batch_get_v1(
             hash_values, host_indices, extra_info
         )
+        if samples is not None:
+            samples.append((time.perf_counter() - start) * 1000)
         inc = 0
         for i in range(len(hash_values)):
             if not results[i]:
@@ -992,7 +1000,12 @@ class HiCacheController:
         dummy_page_dst = [
             self.mem_pool_host.get_dummy_flat_data_page() for _ in hash_values
         ]
+        samples = getattr(operation, "pd_get_samples", None)
+        if samples is not None:
+            start = time.perf_counter()
         page_data = self.storage_backend.batch_get(hash_values, dummy_page_dst)
+        if samples is not None:
+            samples.append((time.perf_counter() - start) * 1000)
         if page_data is None:
             return
         for i in range(len(hash_values)):
@@ -1028,7 +1041,12 @@ class HiCacheController:
             prev_completed_tokens = operation.completed_tokens
             # Get one batch token, and update the completed_tokens if succeed
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
-            self.page_get_func(operation, batch_hashes, batch_host_indices, extra_info)
+            with (
+                torch.cuda.nvtx.range(f"PD_MAIN:GET:{operation.request_id}")
+                if os.getenv("SGLANG_PD_TIMELINE") == "1"
+                else nullcontext()
+            ):
+                self.page_get_func(operation, batch_hashes, batch_host_indices, extra_info)
             # Check termination
             if (
                 operation.completed_tokens
@@ -1268,7 +1286,12 @@ class HiCacheController:
             # Set one batch token, and record if success.
             # todo: allow partial success
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
-            success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
+            with (
+                torch.cuda.nvtx.range("PD_MAIN:PUT")
+                if os.getenv("SGLANG_PD_TIMELINE") == "1"
+                else nullcontext()
+            ):
+                success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:
                 logger.warning(
                     f"Write page to storage: {len(batch_hashes)} pages failed."

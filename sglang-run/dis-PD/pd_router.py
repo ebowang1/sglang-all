@@ -29,7 +29,7 @@ def post_p(p):
             "Prefill request identity mismatch")
     require(meta["finish_reason"]["type"] in ("length", "stop"), "Prefill failed")
     return {k: meta[k] for k in ("id", "dp_rank", "prompt_tokens", "cached_tokens",
-                                 "cached_tokens_details", "finish_reason") if k in meta}
+                                 "cached_tokens_details", "finish_reason", "pd_timing") if k in meta}
 
 
 class Router(BaseHTTPRequestHandler):

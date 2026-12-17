@@ -46,7 +46,7 @@ def launch_identity(raw, role, batch):
                 for k in ("qos_build", "pd_model")), "missing source or model fingerprint")
     require(raw.get("disaggregation_mode") == role, "wrong PD role")
     result = {k: labels[k] for k in (*expected, "qos_build", "pd_model")}
-    if c.BOUNDED:
+    if c.BOUNDED or c.MAIN:
         require(re.fullmatch("[0-9a-f]{64}", labels.get("pd_native", "")),
                 "missing native build fingerprint")
         result["pd_native"] = labels["pd_native"]
@@ -67,6 +67,9 @@ def inspect_role(raw, role, batch, a):
                     enable_hicache_l3_rdma_qos=False, enable_pd_rdma_qos=False,
                     enable_pd_rdma_credit=False, mem_fraction_static=c.MEM[role],
                     hicache_storage_backend="mooncake" if is_p else None)
+    if c.MAIN:
+        expected.update(deepep_mode="auto" if is_p else "low_latency", stream_interval=1,
+                        enable_pd_remote_signal=c.FULL, pd_write_wqe_limit=c.WRITE_LIMIT)
     if c.BOUNDED:
         expected.update(enable_pd_remote_signal=c.FULL,
                         pd_write_wqe_limit=c.WRITE_LIMIT,
@@ -82,6 +85,9 @@ def inspect_role(raw, role, batch, a):
         if isinstance(storage, str):
             storage = json.loads(storage)
         require(all(storage.get(k) == v for k, v in c.storage_config().items()), "unexpected L3 config")
+        if c.MAIN and not c.FULL:
+            require(not storage.get("l3_read_wqe_limit") and not storage.get("rdma_qos_targets"),
+                    "native Default must not install the experimental READ budget")
         require(raw["cuda_graph_config"]["prefill"]["backend"] == "disabled", "P must be eager")
     for k, v in expected.items():
         require(k in raw and raw[k] == v, f"{role}: wrong {k}")
@@ -91,6 +97,12 @@ def inspect_role(raw, role, batch, a):
     capacity, ranks = [], []
     for st in states:
         require(launch_identity(st, role, batch) == labels, "DP identity mismatch")
+        if c.MAIN:
+            enough(st["effective_max_running_requests_per_dp"] >= 2,
+                   f"{role}: two in-flight requests per DP required")
+            for key in ("stream_interval", "deepep_mode", "enable_pd_remote_signal",
+                        "pd_write_wqe_limit"):
+                require(st.get(key) == expected[key], f"{role}: DP differs at {key}")
         if c.BOUNDED:
             require(st.get("enable_pd_remote_signal") == c.FULL
                     and st.get("pd_write_wqe_limit") == c.WRITE_LIMIT,
@@ -114,6 +126,11 @@ def inspect_role(raw, role, batch, a):
             require(st.get(k) == expected[k], f"{role}: DP differs at {k}")
         cap = st["memory_usage"]["token_capacity"]
         enough(cap >= a.input_len + (0 if is_p else a.max_new_tokens), f"{role}: KV capacity")
+        if c.MAIN and not is_p:
+            # A must leave space for B on the same DP. Include scheduler reservations.
+            reserve = raw.get("num_reserved_decode_tokens", 512)
+            enough(cap >= 2 * a.input_len + 376 + 8 + 2 * reserve,
+                   "Decode DP cannot admit a long request and an arriving short request")
         capacity.append(cap)
         if not is_p:
             continue
@@ -205,14 +222,26 @@ def admit(a, report):
     # Store setup can leave warmup objects. Exclude a previously filled pool.
     require(baseline["metrics"]["master_allocated_bytes"] < c.GIB,
             "unexpected pre-existing L3 data; use a clean PD pool")
-    report["pair_fingerprint"] = digest([c.SETTINGS, c.SCRIPT_ID,
+    pair_settings = dict(c.SETTINGS)
+    if c.MAIN:
+        # Native-vs-system deliberately includes the cost of both depth limits.
+        for k in ("read_limit", "write_limit"):
+            pair_settings.pop(k)
+    report["pair_fingerprint"] = digest([pair_settings, c.SCRIPT_ID,
         report["prefill"]["labels"]["qos_build"], report["prefill"]["labels"]["pd_model"],
         report["prefill"]["labels"].get("pd_native"),
         report["workload_sha256"], a.verify_prefetch, texts,
         [report[role]["version"] for role in c.API]])
     if c.BOUNDED:
         report["store_agents"] = c.store_agents()
-    if c.FULL and a.run:
+    if c.MAIN and c.FULL and a.run:
+        from pd_mixed import validate_pair
+        with open(a.paired_default, encoding="utf-8") as f:
+            paired = json.load(f)
+        validate_pair(paired, report, before_run=True)
+        report["paired_default_sha256"] = digest(paired)
+        report["paired_default"] = str(a.paired_default)
+    elif c.FULL and a.run:
         with open(a.paired_bounded, encoding="utf-8") as file:
             baseline = json.load(file)
         require(baseline["arm"] == "bounded" and baseline["schema"] == report["schema"]

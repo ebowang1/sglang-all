@@ -42,6 +42,10 @@ KV = os.getenv("PD_KV_DTYPE", "fp8_e4m3")
 ARM = os.getenv("PD_ARM", "default")
 require(ARM in ("default", "bounded", "full"), "invalid PD_ARM")
 FULL = ARM == "full"
+MAIN = os.getenv("PD_MAIN", "0") == "1"
+TRACE = os.getenv("PD_MAIN_TRACE", "0") == "1"
+require(not TRACE or MAIN, "PD_MAIN_TRACE requires PD_MAIN=1")
+require(not MAIN or ARM in ("default", "full"), "PD_MAIN compares native default with full")
 BOUNDED = ARM != "default"
 READ_LIMIT = int(os.getenv("PD_READ_WQE", "16")) if BOUNDED else 0
 WRITE_LIMIT = int(os.getenv("PD_WRITE_WQE", "16")) if BOUNDED else 0
@@ -78,6 +82,10 @@ SETTINGS = dict(topology=TOPOLOGY, api=API, store_bytes=STORE_BYTES, storage=L3,
                 model=MODEL, arch=ARCH, dtype=KV, ratio=RATIO, numa=NUMA, mem=MEM)
 SETTINGS.update(read_limit=READ_LIMIT, write_limit=WRITE_LIMIT, signal_gid=GID,
                 python_roots=LIB_ROOTS, library_dirs=LIB_DIRS, master_bin=MASTER_BIN)
+if MAIN:
+    require(ARCH == "GlmMoeDsaForCausalLM", "PD_MAIN requires GLM-5")
+    require(not FULL or READ_LIMIT == WRITE_LIMIT == 16, "PD_MAIN full uses 16/16 WQEs")
+    SETTINGS.update(experiment="glm64k-burst/v1", trace=TRACE, stream_interval=1)
 CONFIG_ID = digest([SETTINGS, ARM])
 SCRIPT_ID = digest({f.name: hashlib.sha256(f.read_bytes()).hexdigest()
                     for f in sorted(HERE.glob("pd_*.py"))})
