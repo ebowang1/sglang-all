@@ -2762,10 +2762,6 @@ class Scheduler(
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
                     continue
-                # Pop the number of tokens loaded from storage (L3 hits)
-                req.storage_hit_length = self.tree_cache.pop_prefetch_loaded_tokens(
-                    req.rid
-                )
 
             req.init_next_round_input(self.tree_cache)
             res = adder.add_one_req(
@@ -2773,6 +2769,15 @@ class Scheduler(
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+
+            # A ready request can still be deferred (for example, by
+            # prefill_max_requests). Consume the one-shot L3 counter only
+            # on admission. A non-CONTINUE result can also admit the last req.
+            added = bool(adder.can_run_list) and req is adder.can_run_list[-1]
+            if self.enable_hicache_storage and added:
+                req.storage_hit_length = self.tree_cache.pop_prefetch_loaded_tokens(
+                    req.rid
+                )
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -2790,7 +2795,6 @@ class Scheduler(
                 # Only free if the slot was freshly allocated in this batch (not
                 # pre-existing from a session). Session-held slots have their own
                 # lifecycle and freeing them here causes double-free.
-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if (
                     not added
                     and req.mamba_pool_idx is not None

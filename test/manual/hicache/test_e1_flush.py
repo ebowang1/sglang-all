@@ -419,5 +419,46 @@ class DiagnosticRouting(unittest.TestCase):
         self.pool.available_size.assert_not_called()
 
 
+class TestDeferredStorageHit(unittest.TestCase):
+    def test_pop_only_after_admission(self):
+        # Exercise the scheduler's actual waiting-queue loop without torch.
+        path = ROOT / "python/sglang/srt/managers/scheduler.py"
+        tree = ast.parse(path.read_text(encoding="utf8"))
+        method = next(x for x in ast.walk(tree)
+                      if isinstance(x, ast.FunctionDef) and x.name == "_get_new_batch_prefill_raw")
+        loop = next(x for x in ast.walk(method)
+                    if isinstance(x, ast.For) and ast.unparse(x.iter) == "self.waiting_queue"
+                    and "check_prefetch_progress" in ast.unparse(x))
+        code = compile(ast.Module(body=[loop], type_ignores=[]), str(path), "exec")
+        hits = {"a": 19456, "b": 19456}
+        cache = NS(check_prefetch_progress=lambda rid: True,
+                   pop_prefetch_loaded_tokens=lambda rid: hits.pop(rid, 0))
+        requests = [NS(rid=rid, storage_hit_length=0, mamba_pool_idx=None,
+                       init_next_round_input=Mock()) for rid in hits]
+        scheduler = NS(tree_cache=cache, enable_lora=False, waiting_queue=requests,
+                       running_batch=NS(reqs=[], batch_is_full=False),
+                       get_num_allocatable_reqs=lambda size: 8, disaggregation_mode="null",
+                       enable_hicache_storage=True, chunked_req=None, truncation_align_size=None)
+        adder = NS(can_run_list=[])
+
+        def admit(req, **kwargs):
+            if adder.can_run_list:
+                return "full"
+            adder.can_run_list.append(req)
+            return "continue" if req.rid == "a" else "full"
+
+        adder.add_one_req = admit
+        ctx = dict(self=scheduler, adder=adder, DisaggregationMode=NS(PREFILL="prefill"),
+                   AddReqResult=NS(CONTINUE="continue", NO_TOKEN="exhausted"))
+        exec(code, ctx)
+        self.assertEqual(requests[0].storage_hit_length, 19456)
+        self.assertEqual(hits, {"b": 19456})
+        adder.can_run_list.clear()
+        scheduler.waiting_queue = requests[1:]
+        exec(code, ctx)
+        self.assertEqual(requests[1].storage_hit_length, 19456)
+        self.assertEqual(hits, {})
+
+
 if __name__ == "__main__":
     unittest.main()
