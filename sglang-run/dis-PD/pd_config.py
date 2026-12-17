@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -50,6 +50,8 @@ require(not BOUNDED or (1 <= READ_LIMIT <= 65535 and 1 <= WRITE_LIMIT <= 65535
                         and 0 <= GID <= 255), "invalid PD signaling settings")
 LIB_ROOTS = os.getenv("PD_PYTHON_ROOTS", "")
 LIB_DIRS = os.getenv("PD_LIBRARY_DIRS", "")
+MASTER_BIN = os.getenv("PD_MASTER_BIN", "/usr/local/bin/mooncake_master")
+require(PurePosixPath(MASTER_BIN).is_absolute(), "PD_MASTER_BIN must be an absolute Linux path")
 
 
 def store_agents():
@@ -75,7 +77,7 @@ L3 = dict(master_server_address=MASTER, master_metrics_port=METRICS_PORT,
 SETTINGS = dict(topology=TOPOLOGY, api=API, store_bytes=STORE_BYTES, storage=L3,
                 model=MODEL, arch=ARCH, dtype=KV, ratio=RATIO, numa=NUMA, mem=MEM)
 SETTINGS.update(read_limit=READ_LIMIT, write_limit=WRITE_LIMIT, signal_gid=GID,
-                python_roots=LIB_ROOTS, library_dirs=LIB_DIRS)
+                python_roots=LIB_ROOTS, library_dirs=LIB_DIRS, master_bin=MASTER_BIN)
 CONFIG_ID = digest([SETTINGS, ARM])
 SCRIPT_ID = digest({f.name: hashlib.sha256(f.read_bytes()).hexdigest()
                     for f in sorted(HERE.glob("pd_*.py"))})

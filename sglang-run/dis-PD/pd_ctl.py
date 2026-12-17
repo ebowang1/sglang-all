@@ -37,8 +37,8 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
         tag["pd_native"] = native
     env = {"PD_BATCH": batch, "PD_COMPONENT": part, "PYTHONDONTWRITEBYTECODE": "1"}
     if part == "master":
-        env["LD_LIBRARY_PATH"] = "/usr/local/lib"
-        return env, ["/usr/local/bin/mooncake_master", f"--rpc_port={c.MASTER_PORT}",
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (c.LIB_DIRS, "/usr/local/lib")))
+        return env, [c.MASTER_BIN, f"--rpc_port={c.MASTER_PORT}",
                      f"--metrics_port={c.METRICS_PORT}", "--default_kv_lease_ttl=600000",
                      "--default_kv_soft_pin_ttl=3600000", "--enable_http_metadata_server=false",
                      "--enable_metric_reporting=false", "--logtostderr=true"]
@@ -48,7 +48,11 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
                    MOONCAKE_TE_META_DATA_SERVER="P2PHANDSHAKE", MOONCAKE_PROTOCOL="rdma",
                    MOONCAKE_DEVICE=c.IB, MOONCAKE_MASTER=c.MASTER,
                    MOONCAKE_GLOBAL_SEGMENT_SIZE=str(c.STORE_BYTES), MOONCAKE_LOCAL_BUFFER_SIZE="0",
-                   LD_LIBRARY_PATH=f"/usr/local/lib:{site}/mooncake:{site}/mooncake_transfer_engine.libs")
+                   LD_LIBRARY_PATH=os.pathsep.join(filter(None, (
+                       c.LIB_DIRS, "/usr/local/lib", str(site / "mooncake"),
+                       str(site / "mooncake_transfer_engine.libs")))))
+        if c.LIB_ROOTS:
+            env["PYTHONPATH"] = c.LIB_ROOTS
         return env, [py, "-m", "mooncake.mooncake_store_service", "--port", str(c.STORE_PORT),
                      "--max-wait-time", "60"]
     if part == "router":
@@ -123,7 +127,7 @@ def local_check(node, part=None):
         require(not output("nvidia-smi", "--query-compute-apps=pid",
                            "--format=csv,noheader,nounits").strip(), "GPU busy")
     if node == "16":
-        require(os.access("/usr/local/bin/mooncake_master", os.X_OK), "missing master")
+        require(os.access(c.MASTER_BIN, os.X_OK), f"missing master: {c.MASTER_BIN}")
     cfg = Path(c.MODEL) / "config.json"
     model = json.loads(cfg.read_text())
     require(c.ARCH in model["architectures"], "wrong model architecture")

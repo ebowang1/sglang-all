@@ -187,6 +187,17 @@ class TestCore(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.store_agents()
 
+    def test_storage_uses_release_paths(self):
+        with patch.multiple(c, MASTER_BIN="/release/bin/mooncake_master",
+                            LIB_DIRS="/release/lib", LIB_ROOTS="/release/pkg"):
+            env, cmd = ctl.plan("16", "master", "test")
+            self.assertEqual(cmd[0], c.MASTER_BIN)
+            self.assertEqual(env["LD_LIBRARY_PATH"].split(os.pathsep)[0], c.LIB_DIRS)
+            for node in c.STORES:
+                env, _ = ctl.plan(node, "store", "test")
+                self.assertEqual(env["PYTHONPATH"], c.LIB_ROOTS)
+                self.assertEqual(env["LD_LIBRARY_PATH"].split(os.pathsep)[0], c.LIB_DIRS)
+
     def test_missing_or_skipped_signal(self):
         def scores(value,skipped=0):
             return {"signals":{"prefill":[dict(posted=value,sessions=1,signaled=1,local_blocks=0,
