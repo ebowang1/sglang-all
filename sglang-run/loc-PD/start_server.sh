@@ -89,9 +89,16 @@ if [[ "$cache_source" == storage ]]; then
         : "${RDMA_QOS_TARGETS:?supply Store handshake agents for the shared READ budget}"
         export MAX_OUTSTANDING_WQE="${MAX_OUTSTANDING_WQE:-16}"
         [[ "$MAX_OUTSTANDING_WQE" =~ ^[1-9][0-9]{0,4}$ ]] && (( MAX_OUTSTANDING_WQE <= 65535 )) || fail 'invalid MAX_OUTSTANDING_WQE'
-        export SGLANG_L3_QOS_LOCAL_RANKS=8
+        # This is the number of READ signal slots visible to one engine,
+        # independent of the eight participating TP ranks on this host.
+        export SGLANG_L3_QOS_LOCAL_RANKS="${SGLANG_L3_QOS_LOCAL_RANKS:-1}"
+        case "$SGLANG_L3_QOS_LOCAL_RANKS" in
+            1|8) ;;
+            *) fail 'expected one rank-local slot or eight node-wide slots' ;;
+        esac
         export SGLANG_HICACHE_MOONCAKE_REUSE_TE=1
-        printf '[start] L3 READ local_ranks=8 max_outstanding_wqe=%s per engine\n' "$MAX_OUTSTANDING_WQE"
+        printf '[start] L3 READ slots=%s max_outstanding_wqe=%s per engine\n' \
+            "$SGLANG_L3_QOS_LOCAL_RANKS" "$MAX_OUTSTANDING_WQE"
     fi
     PYTHON_BIN="${PYTHON_BIN:-python3}"
     extra_config=$("$PYTHON_BIN" - "$NODE_RANK" <<'PY'
@@ -114,6 +121,7 @@ if cfg["protocol"] == "rdma" and os.environ["RDMA_QOS_DIRECTION"] == "read":
     if not targets or len(targets) != len(set(targets)):
         raise SystemExit("expected distinct L3 READ target agents")
     cfg["l3_read_wqe_limit"] = int(os.environ["MAX_OUTSTANDING_WQE"])
+    cfg["l3_read_pause_slots"] = int(os.environ["SGLANG_L3_QOS_LOCAL_RANKS"])
 if targets:
     cfg["rdma_qos_targets"] = targets
     cfg["rdma_qos_local_dev"] = os.environ.get("RDMA_QOS_LOCAL_DEV", "cpu:0")

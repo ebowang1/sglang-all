@@ -94,6 +94,36 @@ class TestMixed(unittest.TestCase):
 
 
 class TestReadGroup(unittest.TestCase):
+    def test_rank_local_pause_and_resume_are_private_in_both_directions(self):
+        # Exercise the actual descriptor layout used by the Mooncake binding.
+        with patch.dict(os.environ, {
+            "SGLANG_L3_QOS_LOCAL_RANKS": "1",
+            "MAX_OUTSTANDING_WQE": "16",
+            groups._PATH: "must-not-be-opened",
+        }), groups.launch_group(NS(tp_size=16, nnodes=2, pp_size=1)):
+            workers, readers = [], []
+            for rank in (8, 9):
+                group = groups.ReadGroup(rank, lambda addr, size: addr)
+                self.addCleanup(group.file.close)
+                self.addCleanup(group.mapping.close)
+                workers.append(ctypes.c_uint32.from_address(group.device_address))
+                self.assertEqual(group.device_address, group.host_address)
+
+                def configure(fd, slots, limit, agents):
+                    self.assertEqual((slots, limit, agents), (1, 16, ["a:1", "b:2"]))
+                    view = mmap.mmap(fd, mmap.PAGESIZE, access=mmap.ACCESS_READ)
+                    self.addCleanup(view.close)
+                    readers.append(view)
+
+                group.attach(NS(configure_l3_read_group=configure), ["a:1", "b:2"])
+
+            for idx, epoch, expected in [
+                (0, 1, [1, 0]), (1, 2, [1, 2]), (0, 0, [0, 2]),
+                (0, 3, [3, 2]), (1, 0, [3, 0]), (0, 0, [0, 0]),
+            ]:
+                workers[idx].value = epoch
+                self.assertEqual([int.from_bytes(x[:4], "little") for x in readers], expected)
+
     def test_slots_share_page_but_not_owner(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

@@ -421,6 +421,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     device_name = ""
             self.l3_read_wqe_limit = (extra_config or {}).get("l3_read_wqe_limit")
             if self.l3_read_wqe_limit is not None:
+                expected_slots = extra_config.get("l3_read_pause_slots")
+                if expected_slots is not None and (
+                    type(expected_slots) is not int
+                    or not 1 <= expected_slots <= 64
+                    or expected_slots != int(os.getenv("SGLANG_L3_QOS_LOCAL_RANKS", "1"))
+                ):
+                    raise ValueError("L3 READ pause slot count differs from the launcher")
                 if (
                     self.config.standalone_storage
                     or type(self.l3_read_wqe_limit) is not int
@@ -555,8 +562,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         f"Expected L3 READ WQE limit {self.l3_read_wqe_limit}, got {actual}"
                     )
                 logger.info(
-                    "L3 READ budget verified gpu=%s limit=%s pause=%s",
-                    shared.gpu_id, actual, self.enable_hicache_l3_rdma_qos,
+                    "L3 READ budget verified gpu=%s limit=%s pause=%s slots=%s",
+                    shared.gpu_id, actual, self.enable_hicache_l3_rdma_qos, expected_slots,
                 )
 
             self.enable_storage_metrics = False

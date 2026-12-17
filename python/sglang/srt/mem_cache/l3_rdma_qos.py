@@ -158,7 +158,7 @@ def _replace_rule_groups(shared_engine, groups):
             if set(groups) != {"l3"}:
                 raise ValueError("early_read only supports colocated L3 READ rules")
             # Watch this rank's CPU alias, not the local SM word or CUDA alias.
-            # Every sender additionally checks the entire group before posting.
+            # Senders check their configured slots (one for rank-local).
             address = group.host_address
         rc = engine.register_pause_rules(address, merged, *poll)
         if rc != 0:

@@ -331,7 +331,12 @@ def read_budget(raw):
         return {}
     limit = extra["l3_read_wqe_limit"]
     require(positive_int(limit) and limit <= 65535, "invalid L3 READ WQE limit")
-    return {"l3_read_wqe_limit": limit}
+    budget = {"l3_read_wqe_limit": limit}
+    if "l3_read_pause_slots" in extra:
+        slots = extra["l3_read_pause_slots"]
+        require(positive_int(slots) and slots in (1, 8), "invalid L3 READ pause slots")
+        budget["l3_read_pause_slots"] = slots
+    return budget
 
 
 def prefill_controls(raw):

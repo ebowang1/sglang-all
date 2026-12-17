@@ -223,6 +223,19 @@ class Pipeline(unittest.TestCase):
         raw["extra_metric_labels"]["qos_ep_window"] = "data"
         self.assertNotEqual(cfg, pilot.settings(raw, a))
 
+    def test_rank_local_and_node_wide_controls_are_distinct(self):
+        raw = server(0, self.diag)
+        extra = raw["hicache_storage_backend_extra_config"]
+        extra.update(l3_read_wqe_limit=16, l3_read_pause_slots=1)
+        a = NS(arm="default", model=pilot.BASE_MODEL, cache_source="storage")
+        first = pilot.settings(raw, a)
+        self.assertEqual(first["l3_read_pause_slots"], 1)
+        extra["l3_read_pause_slots"] = 8
+        self.assertNotEqual(first, pilot.settings(raw, a))
+        extra["l3_read_pause_slots"] = 0
+        with self.assertRaisesRegex(Exception, "pause slots"):
+            pilot.settings(raw, a)
+
     def test_read_budget_mismatch_between_dps(self):
         raw = server(0, self.diag)
         raw["hicache_storage_backend_extra_config"]["l3_read_wqe_limit"] = 16

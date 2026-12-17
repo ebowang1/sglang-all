@@ -215,6 +215,17 @@ class TestMooncakeRdmaQos(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "limit 16, got 24"):
                 self._make_store(extra_config=extra)
 
+    def test_wrong_slot_count_is_rejected_before_storage_setup(self):
+        import os
+
+        with patch.dict(os.environ, {"SGLANG_L3_QOS_LOCAL_RANKS": "8"}):
+            with self.assertRaisesRegex(ValueError, "slot count"):
+                self._make_store(extra_config={
+                    "l3_read_wqe_limit": 16, "l3_read_pause_slots": 1,
+                    "rdma_qos_targets": ["a:1", "b:2"],
+                })
+        self.assertFalse(self.created_stores[-1].setup_calls)
+
     def test_budget_without_shared_engine_fails_even_on_default(self):
         self.shared_engine = None
         with self.assertRaisesRegex(RuntimeError, "shared Mooncake transfer engine"):
