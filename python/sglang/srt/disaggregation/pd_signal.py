@@ -170,6 +170,11 @@ class SessionLinks:
     def __init__(self, manager, factory, window):
         self.engine = manager.engine.engine
         self.device = manager.engine.get_ib_device()
+        self.affinity = os.getenv("SGLANG_PD_GPU_HCAS")
+        if self.affinity:
+            self.gpu = int(manager.kv_args.gpu_id)
+            if self.device != json.loads(self.affinity)[str(self.gpu)]:
+                raise ValueError("PD engine does not match local GPU affinity")
         self.gid = int(os.getenv("PD_SIGNAL_GID", "3"))
         self.limit = manager.server_args.pd_write_wqe_limit
         self.remote = manager.server_args.enable_pd_remote_signal
@@ -248,12 +253,13 @@ class SessionLinks:
 
     def stats(self):
         with self.lock:
+            affinity = dict(device=self.device, gpu=self.gpu) if self.affinity else {}
             if self.is_p:
                 data = self.engine.pd_write_stats()
-                data.update(self_errors=self.errors)
+                data.update(self_errors=self.errors, **affinity)
                 return data
             data = dict(registered=sum(event.is_set() for _, event in self.pending.values()),
-                        self_errors=self.errors)
+                        self_errors=self.errors, **affinity)
             if self.remote:
                 data.update(self.window.publisher.stats())
                 data.update(attention_sites=self.window.starts, fallbacks=self.window.fallbacks,

@@ -13,6 +13,16 @@ iteration = 0
 _gloo = 0
 _rows = []
 _started = set()
+_io = {"get_ok": 0, "put_ok": 0, "get_bytes": 0}
+_affinity = bool(os.getenv("SGLANG_PD_GPU_HCAS"))
+
+
+def record_io(kind, results):
+    """Per process, successful L3 objects. PUTs can be deduplicated by the Store."""
+    if results is not None:
+        _io[kind + "_ok"] += sum(1 for x in results if x >= 0)
+        if kind == "get":
+            _io["get_bytes"] += sum(int(x) for x in results if x > 0)
 
 
 def arm(req, links):
@@ -48,7 +58,9 @@ def observe(links, targets, epoch, width, rid):
             s = engine.pd_write_stats()
             record = dict(kind=kind, when=time.time_ns(), planned=epoch, duration=width,
                           gpu=links.gpu, **s)
-            if links.gpu == 0:
+            if _affinity:
+                record.update(device=links.device, **_io)
+            if _affinity or links.gpu == 0:
                 try:
                     record["tx_words"] = int(counter.read_text())
                 except (OSError, ValueError):

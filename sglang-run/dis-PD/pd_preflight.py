@@ -70,6 +70,10 @@ def inspect_role(raw, role, batch, a):
     if c.MAIN:
         expected.update(deepep_mode="auto" if is_p else "low_latency", stream_interval=1,
                         enable_pd_remote_signal=c.FULL, pd_write_wqe_limit=c.WRITE_LIMIT)
+    if c.AFFINITY:
+        expected.update(disaggregation_ib_device=c.WORKER_IB)
+        if is_p:
+            expected.update(mooncake_ib_device=c.WORKER_IB)
     if c.BOUNDED:
         expected.update(enable_pd_remote_signal=c.FULL,
                         pd_write_wqe_limit=c.WRITE_LIMIT,
@@ -108,6 +112,9 @@ def inspect_role(raw, role, batch, a):
                     and st.get("pd_write_wqe_limit") == c.WRITE_LIMIT,
                     "mismatched PD signal settings")
             require(st["pd_signal"]["self_errors"] == 0, "PD registration failure")
+            if c.AFFINITY:
+                sig = st["pd_signal"]
+                require(sig["device"] == c.GPU_HCAS[str(sig["gpu"])], "incorrect worker HCA")
             if c.PROBE and not c.FULL:
                 quiet = ("signaled", "observations", "local_blocks", "remote_blocks") if is_p else (
                     "sent", "skipped", "marker", "targets")

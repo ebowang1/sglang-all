@@ -403,7 +403,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
             # Handle JSON device_name configuration
             device_name = self.config.device_name
-            if device_name and device_name.strip().startswith("{"):
+            affinity = os.getenv("SGLANG_PD_GPU_HCAS")
+            if not affinity and device_name and device_name.strip().startswith("{"):
                 try:
                     device_config = json.loads(device_name)
                     if storage_config and hasattr(storage_config, "tp_rank"):
@@ -460,6 +461,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self._shared_mooncake_transfer_engine = None
                     logger.debug("Failed to reuse initialized mooncake transfer engine")
 
+                if affinity:
+                    # In DP attention storage_config.tp_rank may be group-local.
+                    # PD selects a NIC by physical local GPU, including DP1/DP3.
+                    shared = self._shared_mooncake_transfer_engine
+                    if shared is None or json.loads(device_name) != json.loads(affinity):
+                        raise RuntimeError("PD/L3 affinity maps differ or shared engine unavailable")
+                    device_name = json.loads(affinity)[str(shared.gpu_id)]
+                    if shared.get_ib_device() != device_name:
+                        raise RuntimeError("PD and L3 must use the same local HCA")
+                    logger.info("PD_AFFINITY L3 gpu=%s hca=%s", shared.gpu_id, device_name)
+
                 # Only reuse the shared MooncakeTransferEngine when its
                 # configuration matches the one used by MooncakeStore. Mooncake
                 # represents an unspecified IB device as either "" or None.
@@ -471,7 +483,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     and self.config.protocol == "rdma"
                 )
                 if not reuse_shared_engine and (
-                    self.enable_hicache_l3_rdma_qos or self.l3_read_wqe_limit is not None
+                    affinity or self.enable_hicache_l3_rdma_qos or self.l3_read_wqe_limit is not None
                 ):
                     raise RuntimeError(
                         "L3 READ limits and pause rules require reusing an "
@@ -1247,23 +1259,26 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def clear(self) -> None:
         self.store.remove_all()
 
+    def _record_affinity_io(self, kind, results):
+        if os.getenv("SGLANG_PD_GPU_HCAS") and os.getenv("SGLANG_PD_STEP_DIR"):
+            from sglang.srt.disaggregation.pd_probe import record_io
+
+            record_io(kind, results)
+        return results
+
     def _put_batch_zero_copy_impl(
         self, key_strs: List[str], buffer_ptrs: List[Any], buffer_sizes: List[Any]
     ) -> List[int]:
-        if self._uses_multi_buffer(buffer_ptrs):
-            return self.store.batch_put_from_multi_buffers(
-                key_strs, buffer_ptrs, buffer_sizes
-            )
-        return self.store.batch_put_from(key_strs, buffer_ptrs, buffer_sizes)
+        put = (self.store.batch_put_from_multi_buffers if self._uses_multi_buffer(buffer_ptrs)
+               else self.store.batch_put_from)
+        return self._record_affinity_io("put", put(key_strs, buffer_ptrs, buffer_sizes))
 
     def _get_batch_zero_copy_impl(
         self, key_strs: List[str], buffer_ptrs: List[Any], buffer_sizes: List[Any]
     ) -> List[int]:
-        if self._uses_multi_buffer(buffer_ptrs):
-            return self.store.batch_get_into_multi_buffers(
-                key_strs, buffer_ptrs, buffer_sizes
-            )
-        return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
+        get = (self.store.batch_get_into_multi_buffers if self._uses_multi_buffer(buffer_ptrs)
+               else self.store.batch_get_into)
+        return self._record_affinity_io("get", get(key_strs, buffer_ptrs, buffer_sizes))
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
         return self.store.batch_is_exist(key_strs)

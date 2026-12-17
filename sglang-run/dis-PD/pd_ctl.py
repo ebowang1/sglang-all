@@ -46,7 +46,7 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
         site = c.VENV / "lib/python3.12/site-packages"
         env.update(MOONCAKE_LOCAL_HOSTNAME=f"{c.IP[node]}:{c.SEG_PORT}",
                    MOONCAKE_TE_META_DATA_SERVER="P2PHANDSHAKE", MOONCAKE_PROTOCOL="rdma",
-                   MOONCAKE_DEVICE=c.IB, MOONCAKE_MASTER=c.MASTER,
+                   MOONCAKE_DEVICE=c.STORE_IB, MOONCAKE_MASTER=c.MASTER,
                    MOONCAKE_GLOBAL_SEGMENT_SIZE=str(c.STORE_BYTES), MOONCAKE_LOCAL_BUFFER_SIZE="0",
                    LD_LIBRARY_PATH=os.pathsep.join(filter(None, (
                        c.LIB_DIRS, "/usr/local/lib", str(site / "mooncake"),
@@ -58,7 +58,11 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
     if part == "router":
         return env, [py, str(c.HERE / "pd_router.py"), "--serve", batch]
     rank = c.WORKERS[node][1]
-    devices = [f"mlx5_bond_{k}" for k in range(1, 9)]
+    devices = list(c.HCAS)
+    if c.AFFINITY:
+        # Ask Mooncake to prefer the same named peer HCA for the host Store.
+        # Each worker still creates just one local RDMA context.
+        env.update(SGLANG_PD_GPU_HCAS=c.WORKER_IB, MC_ENABLE_DEST_DEVICE_AFFINITY="1")
     env.update(PYTHONPATH=os.pathsep.join(filter(None, (str(c.REPO / "python"), c.LIB_ROOTS))),
                LD_PRELOAD="/usr/local/nvshmem/lib/libnvshmem_host.so.3",
                # Only bond1 routes TCP bootstrap between these hosts. The other
@@ -77,7 +81,7 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
             "--attention-backend", "dsa",
             "--nnodes", "2", "--node-rank", str(rank),
             "--dist-init-addr", f"{c.HEAD[part]}:{c.DIST}", "--disaggregation-mode", part,
-            "--disaggregation-transfer-backend", "mooncake", "--disaggregation-ib-device", c.IB,
+            "--disaggregation-transfer-backend", "mooncake", "--disaggregation-ib-device", c.WORKER_IB,
             "--disaggregation-bootstrap-port", str(c.BOOT), "--kv-cache-dtype", c.KV,
             "--page-size", "64", "--mem-fraction-static", str(c.MEM[part]),
             "--enable-metrics", "--enable-request-time-stats-logging", "--enable-cache-report",
@@ -114,7 +118,7 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
                  "--enable-hierarchical-cache", "--hicache-ratio", str(c.RATIO),
                  "--hicache-io-backend", "kernel", "--hicache-mem-layout", "page_first",
                  "--hicache-write-policy", "write_through", "--hicache-storage-backend", "mooncake",
-                 "--hicache-storage-prefetch-policy", "wait_complete", "--mooncake-ib-device", c.IB,
+                 "--hicache-storage-prefetch-policy", "wait_complete", "--mooncake-ib-device", c.WORKER_IB,
                  "--hicache-storage-backend-extra-config", json.dumps(c.storage_config(), separators=(",", ":"))]
     return env, args
 
@@ -149,9 +153,16 @@ def local_check(node, part=None):
     require(c.ARCH in model["architectures"], "wrong model architecture")
     require((c.VENV / "bin/python").is_file(), "missing PD Python environment")
     require(Path("/usr/local/nvshmem/lib/libnvshmem_host.so.3").is_file(), "NVSHMEM missing")
-    for card in {c.IB, *(f"mlx5_bond_{i}" for i in range(1, 9))}:
+    if c.AFFINITY:
+        c.check_pix(output("nvidia-smi", "topo", "-m"))
+    for card in (c.HCAS if c.AFFINITY else {c.IB, *c.HCAS}):
         state = Path("/sys/class/infiniband") / card / "ports/1/state"
         require(state.is_file() and "ACTIVE" in state.read_text(), f"IB port not active: {card}")
+        if c.AFFINITY:
+            gid = state.parent / "gids" / str(c.GID)
+            require(gid.is_file() and int(gid.read_text().strip().replace(":", ""), 16),
+                    f"missing GID on {card}")
+            require((state.parent / "counters/port_xmit_data").is_file(), f"no counter for {card}")
     # Report the actual runtime extension, not just the Mooncake source version.
     probe = "import mooncake.engine as m; import json; paths = dict(engine=m.__file__); "
     if c.BOUNDED or c.MAIN:

@@ -28,6 +28,29 @@ GIB = 1024**3
 STORE_BYTES = int(os.getenv("PD_STORE_GIB", "256")) * GIB
 require(STORE_BYTES > 0, "invalid PD_STORE_GIB")
 IB = os.getenv("PD_IB", "mlx5_bond_1")
+AFFINITY = os.getenv("PD_GPU_AFFINITY", "0") == "1"
+HCAS = tuple(f"mlx5_bond_{n}" for n in range(1, 9))
+# Local CUDA IDs, not global TP ranks. pd_ctl checks each host against topo -m.
+GPU_HCAS = {str(g): f"mlx5_bond_{n}" for g, n in enumerate((1, 4, 3, 2, 7, 6, 8, 5))}
+WORKER_IB = json.dumps(GPU_HCAS, separators=(",", ":")) if AFFINITY else IB
+STORE_IB = ",".join(HCAS) if AFFINITY else IB
+
+
+def check_pix(table):
+    lines = [line.split() for line in table.splitlines() if line.strip()]
+    head = next((row for row in lines if row[0] == "GPU0" and "NIC0" in row), [])
+    mapping = {row[1]: row[0][:-1] for row in lines
+               if len(row) == 2 and re.fullmatch(r"NIC[0-9]+:", row[0])}
+    require(head and all(mapping.get(n) in head for n in HCAS), "missing RDMA bond topology")
+    measured = {}
+    for row in lines:
+        if not re.fullmatch(r"GPU[0-7]", row[0]) or row == head:
+            continue
+        nearby = [h for h in HCAS if row[1+head.index(mapping[h])] == "PIX"]
+        require(len(nearby)==1, f"{row[0]} must have exactly one PIX bond: {nearby}")
+        measured[row[0][3:]] = nearby[0]
+    require(measured == GPU_HCAS, f"unexpected GPU to NIC topology: {measured}")
+    return measured
 MODEL = os.getenv("PD_MODEL", "/data/models/GLM-5-FP8")
 ARCH = os.getenv("PD_ARCH", "GlmMoeDsaForCausalLM")
 RATIO = float(os.getenv("PD_RATIO", "2"))
@@ -76,10 +99,10 @@ def storage_config():
     if not BOUNDED:
         return L3
     return dict(L3, rdma_qos_targets=store_agents(), rdma_qos_direction="all" if FULL else "read",
-                rdma_qos_local_dev="cpu:0", rdma_qos_remote_dev="cpu:1",
+                rdma_qos_local_dev="cpu:0", rdma_qos_remote_dev="*" if AFFINITY else "cpu:1",
                 l3_read_pause_slots=1, l3_read_wqe_limit=READ_LIMIT)
 L3 = dict(master_server_address=MASTER, master_metrics_port=METRICS_PORT,
-          device_name=IB, metadata_server="P2PHANDSHAKE", protocol="rdma",
+          device_name=WORKER_IB, metadata_server="P2PHANDSHAKE", protocol="rdma",
           global_segment_size=0, check_server=True)
 SETTINGS = dict(topology=TOPOLOGY, api=API, store_bytes=STORE_BYTES, storage=L3,
                 model=MODEL, arch=ARCH, dtype=KV, ratio=RATIO, numa=NUMA, mem=MEM)
@@ -91,6 +114,8 @@ if MAIN:
     SETTINGS.update(experiment="glm64k-burst/v1", trace=TRACE, stream_interval=1)
 if PROBE:
     SETTINGS.update(step_probe=True)
+if AFFINITY:
+    SETTINGS.update(gpu_hcas=GPU_HCAS, store_hcas=STORE_IB, match_peer_hca=True)
 CONFIG_ID = digest([SETTINGS, ARM])
 SCRIPT_ID = digest({f.name: hashlib.sha256(f.read_bytes()).hexdigest()
                     for f in sorted(HERE.glob("pd_*.py"))})

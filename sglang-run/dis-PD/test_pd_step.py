@@ -15,6 +15,21 @@ from test_pd_core import pd
 
 
 class TestStepPair(unittest.TestCase):
+    def test_pix_table_uses_nic_legend(self):
+        # GPU0's closest RDMA device is NIC34, not NIC0.
+        lines=["GPU0 GPU1 GPU2 GPU3 GPU4 GPU5 GPU6 GPU7 NIC0 " +
+               " ".join(f"NIC{34+i}" for i in range(8))+" CPU Affinity"]
+        for i in range(8):
+            distances=["PIX" if h==c.GPU_HCAS[str(i)] else "SYS" for h in c.HCAS]
+            lines.append(f"GPU{i} "+"X "*9+" ".join(distances)+" 0-24")
+        lines += [f"NIC{34+i}: {h}" for i,h in enumerate(c.HCAS)]
+        table="\n".join(lines)
+        self.assertEqual(c.check_pix(table),c.GPU_HCAS)
+        for bad in (table.replace("PIX","SYS",1),table.replace("NIC34:", "NIC58:"),
+                    table.replace("PIX SYS","PIX PIX",1)):
+            with self.assertRaises(ValueError):
+                c.check_pix(bad)
+
     def test_clock_only_has_no_publisher(self):
         events=[]
         probe=NS(init=lambda *args: None, tick=events.append)
@@ -52,6 +67,20 @@ class TestStepPair(unittest.TestCase):
                     self.assertEqual("--enable-prefill-ep-qos" in argv,arm=="full")
                     storage=json.loads(argv[argv.index("--hicache-storage-backend-extra-config")+1])
                     self.assertEqual(storage["l3_read_wqe_limit"],16)
+        for arm in ("bounded","full"):
+            for node, role in (("238","prefill"),("88","prefill"),("16","decode"),("143","decode")):
+                plan=json.loads(run(arm,["pd_ctl.py","plan",node],PD_GPU_AFFINITY="1").stdout)
+                env,argv=plan[role]
+                self.assertEqual(json.loads(env["SGLANG_PD_GPU_HCAS"]),c.GPU_HCAS)
+                self.assertEqual(env["MC_ENABLE_DEST_DEVICE_AFFINITY"],"1")
+                self.assertEqual(json.loads(argv[argv.index("--disaggregation-ib-device")+1]),c.GPU_HCAS)
+                if role=="prefill":
+                    store=json.loads(argv[argv.index("--hicache-storage-backend-extra-config")+1])
+                    self.assertEqual(json.loads(store["device_name"]),c.GPU_HCAS)
+                    self.assertEqual(store["rdma_qos_remote_dev"],"*")
+                    self.assertEqual(store["l3_read_wqe_limit"],16)
+                else:
+                    self.assertEqual(plan["store"][0]["MOONCAKE_DEVICE"],",".join(c.HCAS))
         self.assertNotEqual(run("bounded",["pd_step_test.py","--width-ms","1"]).returncode,0)
         self.assertNotEqual(run("bounded",["pd_step_test.py"],PD_READ_WQE="12").returncode,0)
 
