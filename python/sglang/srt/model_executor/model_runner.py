@@ -563,6 +563,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Get available memory before model loading.
         # Stored for later use by alloc_memory_pool().
         self.pre_model_load_memory = self.init_torch_distributed()
+        self.pd_ep_window = None
+        if (server_args.enable_pd_remote_signal
+                and server_args.disaggregation_mode == "decode" and not self.is_draft_worker):
+            from sglang.srt.disaggregation.pd_signal import initialize_decode
+
+            self.pd_ep_window = initialize_decode(self.gpu_id, self.model_config.hf_config)
         if (
             server_args.enable_prefill_ep_qos
             or server_args.enable_hicache_l3_rdma_qos
@@ -3594,7 +3600,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             ctx_mgr = contextlib.nullcontext()
         else:
             ctx_mgr = forward_context(ForwardContext(attn_backend=self.attn_backend))
-        with ctx_mgr, self._decode_pd_credit_scope(forward_batch):
+        pd_guard = contextlib.nullcontext()
+        if self.pd_ep_window is not None:
+            from sglang.srt.disaggregation.pd_signal import forward_guard
+
+            pd_guard = forward_guard()
+        with ctx_mgr, self._decode_pd_credit_scope(forward_batch), pd_guard:
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"

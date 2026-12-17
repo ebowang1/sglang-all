@@ -19,6 +19,7 @@ def _marker_module() -> Module:
         cuda_files=["hicache_qos.cuh"],
         cuda_wrappers=[
             ("write", "&hicache_qos::write"),
+            ("write_pd", "&hicache_qos::write_pd"),
             ("register_read_group", "&hicache_qos::register_read_group"),
             ("write_read_group", "&hicache_qos::write_read_group"),
             ("mapped_host_address", "&hicache_qos::mapped_host_address"),

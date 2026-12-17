@@ -1,0 +1,110 @@
+"""Private ports and explicit PD-only settings for the four-host Default pilot."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from urllib.request import build_opener, ProxyHandler, Request
+
+from pd_workload import require, encoded, digest
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+TOPOLOGY = "pd-disagg-p238-88_d16-143_l3-16-143"
+IP = {"238": "29.209.115.238", "88": "29.209.114.88",
+      "16": "29.209.104.16", "143": "29.209.105.143"}
+WORKERS = {"238": ("prefill", 0), "88": ("prefill", 1),
+           "16": ("decode", 0), "143": ("decode", 1)}
+HEAD = {"prefill": IP["238"], "decode": IP["16"]}
+PORT = {"prefill": 31000, "decode": 31001}
+BOOT, DIST, ROUTER_PORT = 8999, 5100, 8100
+MASTER_PORT, METRICS_PORT, STORE_PORT, SEG_PORT = 51051, 19103, 18180, 12445
+MASTER = f"{IP['16']}:{MASTER_PORT}"
+STORES = ("16", "143")
+METRICS = f"http://{IP['16']}:{METRICS_PORT}/metrics"
+ROUTER = f"http://127.0.0.1:{ROUTER_PORT}"
+API = {role: f"http://{host}:{PORT[role]}" for role, host in HEAD.items()}
+GIB = 1024**3
+STORE_BYTES = int(os.getenv("PD_STORE_GIB", "256")) * GIB
+require(STORE_BYTES > 0, "invalid PD_STORE_GIB")
+IB = os.getenv("PD_IB", "mlx5_bond_1")
+MODEL = os.getenv("PD_MODEL", "/data/models/GLM-5-FP8")
+ARCH = os.getenv("PD_ARCH", "GlmMoeDsaForCausalLM")
+RATIO = float(os.getenv("PD_RATIO", "2"))
+NUMA = os.getenv("PD_NUMA_V2", "0")
+MEM = {"prefill": float(os.getenv("PD_P_MEM", "0.75")),
+       "decode": float(os.getenv("PD_D_MEM", "0.85"))}
+require(1 <= RATIO <= 16 and NUMA in ("0", "1") and all(0 < v < 1 for v in MEM.values()),
+        "invalid PD cache configuration")
+ROOT = Path(os.getenv("PD_RESULTS", "/vllm-workspace/qos-results")) / TOPOLOGY
+VENV = Path(os.getenv("PD_VENV", "/vllm-workspace/.sglang_venv"))
+KV = os.getenv("PD_KV_DTYPE", "fp8_e4m3")
+ARM = os.getenv("PD_ARM", "default")
+require(ARM in ("default", "bounded", "full"), "invalid PD_ARM")
+FULL = ARM == "full"
+BOUNDED = ARM != "default"
+READ_LIMIT = int(os.getenv("PD_READ_WQE", "16")) if BOUNDED else 0
+WRITE_LIMIT = int(os.getenv("PD_WRITE_WQE", "16")) if BOUNDED else 0
+GID = int(os.getenv("PD_SIGNAL_GID", "3"))
+require(not BOUNDED or (1 <= READ_LIMIT <= 65535 and 1 <= WRITE_LIMIT <= 65535
+                        and 0 <= GID <= 255), "invalid PD signaling settings")
+LIB_ROOTS = os.getenv("PD_PYTHON_ROOTS", "")
+LIB_DIRS = os.getenv("PD_LIBRARY_DIRS", "")
+
+
+def store_agents():
+    targets = [s.strip() for s in os.getenv("PD_STORE_AGENTS", "").split(",") if s.strip()]
+    require(len(targets) == len(STORES), "set PD_STORE_AGENTS from both fresh handshake logs")
+    for node, endpoint in zip(STORES, targets):
+        ip, sep, port = endpoint.rpartition(":")
+        require(ip == IP[node] and sep and port.isdigit() and 0 < int(port) < 65536
+                and int(port) not in (MASTER_PORT, METRICS_PORT, STORE_PORT, SEG_PORT),
+                "expected TransferEngine agent for Store "+node)
+    return targets
+
+
+def storage_config():
+    if not BOUNDED:
+        return L3
+    return dict(L3, rdma_qos_targets=store_agents(), rdma_qos_direction="all" if FULL else "read",
+                rdma_qos_local_dev="cpu:0", rdma_qos_remote_dev="cpu:1",
+                l3_read_pause_slots=1, l3_read_wqe_limit=READ_LIMIT)
+L3 = dict(master_server_address=MASTER, master_metrics_port=METRICS_PORT,
+          device_name=IB, metadata_server="P2PHANDSHAKE", protocol="rdma",
+          global_segment_size=0, check_server=True)
+SETTINGS = dict(topology=TOPOLOGY, api=API, store_bytes=STORE_BYTES, storage=L3,
+                model=MODEL, arch=ARCH, dtype=KV, ratio=RATIO, numa=NUMA, mem=MEM)
+SETTINGS.update(read_limit=READ_LIMIT, write_limit=WRITE_LIMIT, signal_gid=GID,
+                python_roots=LIB_ROOTS, library_dirs=LIB_DIRS)
+CONFIG_ID = digest([SETTINGS, ARM])
+SCRIPT_ID = digest({f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                    for f in sorted(HERE.glob("pd_*.py"))})
+
+
+def batch_id(value=None):
+    value = value or os.getenv("PD_BATCH", "")
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value),
+            "set PD_BATCH to a new unique alphanumeric batch name")
+    return value
+
+
+def request(url, body=None, timeout=30):
+    # Never send cluster requests via workstation proxy settings.
+    req = Request(url, encoded(body) if body is not None else None,
+                  headers={"Content-Type": "application/json"})
+    return build_opener(ProxyHandler({})).open(req, timeout=timeout)
+
+
+def get(url, body=None, timeout=30):
+    with request(url, body, timeout) as response:
+        return json.load(response)
+
+
+def file_sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def save(path, data):
+    with path.open("x", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+        f.write("\n")

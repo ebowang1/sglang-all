@@ -700,6 +700,8 @@ class ServerArgs:
     enable_prefill_ep_qos: bool = False
     enable_hicache_l3_rdma_qos: bool = False
     enable_pd_rdma_qos: bool = False
+    enable_pd_remote_signal: bool = False
+    pd_write_wqe_limit: int = 0
     enable_pd_rdma_credit: bool = False
     pd_credit_bind_host: str = "0.0.0.0"
     pd_credit_port: int = 19090
@@ -1107,6 +1109,10 @@ class ServerArgs:
             from sglang.srt.mem_cache.pd_rdma_qos import validate_config as validate_pd
 
             validate_pd(self)
+        if self.enable_pd_remote_signal or self.pd_write_wqe_limit:
+            from sglang.srt.disaggregation.pd_signal import validate_config as validate_signal
+
+            validate_signal(self)
         if self.enable_pd_rdma_credit:
             from sglang.srt.disaggregation.pd_credit_runtime import validate_config as validate_credit
 
@@ -6573,6 +6579,17 @@ class ServerArgs:
             help="Pause Mooncake PD RDMA WRITE during eager Prefill DeepEP "
             "normal Dispatch/Combine windows. Decode targets are learned from "
             "PD registration messages.",
+        )
+        parser.add_argument(
+            "--enable-pd-remote-signal",
+            action="store_true",
+            help="Use per-session RDMA WRITE signals for merged Decode EP windows.",
+        )
+        parser.add_argument(
+            "--pd-write-wqe-limit",
+            type=int,
+            default=0,
+            help="Shared per-P-engine PD WRITE depth (zero disables the PD gate).",
         )
         parser.add_argument(
             "--enable-pd-rdma-credit",

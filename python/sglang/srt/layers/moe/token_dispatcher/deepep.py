@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.prefill_ep_qos import (
     prearm_read_window,
     run_with_completion,
 )
+from sglang.srt.disaggregation.pd_signal import current as current_pd_window
 from sglang.srt.utils import (
     get_bool_env_var,
     get_cuda_version,
@@ -699,6 +700,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
             + self.num_experts
         ) // self.num_experts
+        window = current_pd_window()
+        if window is not None:
+            window.dispatch()
         hidden_states, masked_m, event, hook = self._dispatch_core(
             hidden_states,
             topk_ids,
@@ -810,6 +814,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         if overlap_args is not None:
             self.device_module.current_stream().wait_stream(overlap_args.stream)
 
+        # hook/current_stream_wait above enqueued the receive dependency.
+        # Keep PAUSE asserted throughout dispatch_b and the expert GEMMs.
+        window = current_pd_window()
+        if window is not None:
+            window.complete()
         return hidden_states
 
     def _combine_core(

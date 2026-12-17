@@ -322,6 +322,7 @@ class DeepseekSparseAttnBackend(
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.hisparse_coordinator = model_runner.hisparse_coordinator
+        self.pd_ep_window = getattr(model_runner, "pd_ep_window", None)
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
 
         self.use_mha: bool = False
@@ -1584,6 +1585,8 @@ class DeepseekSparseAttnBackend(
         assert causal, "DSA is causal only"
 
         if self.dsa_decode_impl == "trtllm":
+            if self.pd_ep_window is not None:
+                raise RuntimeError("PD signal requires the post-index DSA marker path")
             return self._forward_trtllm(
                 q,
                 k,
@@ -1653,6 +1656,10 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
 
+        # Issue PAUSE after page selection (not around swap-in), before
+        # attention compute. The matching release belongs to DeepEP Combine.
+        if self.pd_ep_window is not None and forward_batch.forward_mode.is_decode():
+            self.pd_ep_window.attention(layer.layer_id)
         if self.dsa_decode_impl == "flashmla_sparse":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)

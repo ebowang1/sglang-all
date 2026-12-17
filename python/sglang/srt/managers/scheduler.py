@@ -3655,6 +3655,16 @@ class Scheduler(
             }
             ret["hicache_storage"] = controller.storage_backup_status()
 
+        if self.server_args.pd_write_wqe_limit:
+            from sglang.srt.disaggregation.pd_signal import stats
+
+            ret["pd_signal"] = stats()
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                from sglang.srt.mem_cache.l3_rdma_qos import read_group_snapshot, watcher_errors
+
+                ret["pd_read_group"] = list(read_group_snapshot().values())
+                ret["pd_watcher_errors"] = watcher_errors(self.ps.gpu_id)
+
         if (
             not self.spec_algorithm.is_none()
             and self.metrics_reporter.spec_total_num_forward_ct > 0

@@ -36,6 +36,19 @@ __global__ void mark(uint32_t* ptr, uint32_t value) {
   publish(ptr, value);
 }
 
+// Single ordered Decode stream, lifetime-stable addresses during graph replay.
+__global__ void mark_pd(uint64_t* counter, uint64_t* host, bool pause) {
+  const uint64_t word = (++*counter << 1) | uint64_t(pause);
+  asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(host), "l"(word) : "memory");
+}
+
+inline void write_pd(tvm::ffi::TensorView anchor, int64_t counter, int64_t address, bool pause) {
+  host::RuntimeCheck(anchor.device().device_type == kDLCUDA && counter && address &&
+                     !(counter % 8) && !(address % 8), "Invalid PD marker");
+  host::LaunchKernel(1, 1, anchor.device())(
+      mark_pd, reinterpret_cast<uint64_t*>(counter), reinterpret_cast<uint64_t*>(address), pause);
+}
+
 inline int64_t mapped_host_address(tvm::ffi::TensorView anchor, int64_t address) {
   host::RuntimeCheck(anchor.device().device_type == kDLCUDA && address != 0, "Expected CUDA anchor and host address");
   cudaPointerAttributes attr{};

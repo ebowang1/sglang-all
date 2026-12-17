@@ -115,8 +115,12 @@ def register_engine(
     if os.getenv("QOS_EP_WINDOW") == "early_read" and group is None:
         raise RuntimeError("early_read requires a shared L3 READ group")
     if group is not None:
-        if direction != "read" or not local_dev.startswith(("cpu:", "numa:")):
-            raise ValueError("L3 group requires CPU READ rules")
+        # The native group charges only DRAM READs. PUT is covered by the
+        # existing endpoint watcher on the same, early GPU signal.
+        if (direction not in ("read", "all")
+                or (direction == "all" and os.getenv("QOS_EP_WINDOW") != "early_read")
+                or not local_dev.startswith(("cpu:", "numa:"))):
+            raise ValueError("L3 group requires CPU READ or early_read GET+PUT rules")
         group.attach(shared_engine.engine, [r[1] for r in _normalize_rules(rules)])
         logger.info(
             "L3 READ group attached gpu=%s ranks=%s max_outstanding_wqe=%s",
@@ -155,8 +159,13 @@ def _replace_rule_groups(shared_engine, groups):
         poll = (10,) if group is not None else ()
         address = signal.host_address
         if group is not None and os.getenv("QOS_EP_WINDOW") == "early_read":
-            if set(groups) != {"l3"}:
-                raise ValueError("early_read only supports colocated L3 READ rules")
+            if set(groups) - {"l3", "pd"} or any(
+                not local.startswith("cuda:") or direction != "write"
+                for local, _, _, direction in groups.get("pd", ())
+            ):
+                raise ValueError("early_read requires colocated L3 or CUDA PD WRITE rules")
+            if {x[1] for x in groups.get("l3", ())} & {x[1] for x in groups.get("pd", ())}:
+                raise ValueError("Store and Decode agents must be distinct")
             # Watch this rank's CPU alias, not the local SM word or CUDA alias.
             # Senders check their configured slots (one for rank-local).
             address = group.host_address

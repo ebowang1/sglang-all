@@ -167,14 +167,21 @@ class MooncakeKVManager(CommonKVManager):
     ):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
+        self.pd_links = None
+        if getattr(server_args, "pd_write_wqe_limit", 0):
+            from sglang.srt.disaggregation.pd_signal import install
+
+            if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+                raise ValueError("PD core requires direct destination KV ranges")
+            self.pd_links = install(self)
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.enable_trace = server_args.enable_trace
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.start_prefill_thread()
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
             self.session_lock = threading.Lock()
+            self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
             transfer_thread_pool_size = (
@@ -1472,6 +1479,21 @@ class MooncakeKVManager(CommonKVManager):
                 mooncake_session_id = waiting_req_bytes[3].decode("ascii")
                 if room == "None":
                     register_info = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                    if self.pd_links is not None:
+                        from sglang.srt.disaggregation.pd_signal import REPLY
+
+                        try:
+                            response = self.pd_links.accept(
+                                register_info, waiting_req_bytes[15] if len(waiting_req_bytes) > 15 else None
+                            )
+                            na = NetworkAddress(register_info.endpoint, register_info.dst_port)
+                            self._connect(na.to_tcp(), is_ipv6=na.is_ipv6).send_multipart(
+                                [REPLY, response]
+                            )
+                        except Exception:
+                            self.pd_links.errors += 1
+                            logger.exception("PD signal registration failed")
+                            continue
                     self.decode_kv_args_table[mooncake_session_id] = register_info
                     if self.server_args.enable_pd_rdma_credit:
                         from sglang.srt.disaggregation.pd_credit_runtime import (
@@ -1479,7 +1501,9 @@ class MooncakeKVManager(CommonKVManager):
                         )
 
                         register_decode_session(self, mooncake_session_id)
-                    if self.server_args.enable_pd_rdma_qos:
+                    # In full mode the direct pre-post gate reads the early
+                    # local EP slots as well as its own D session inbox.
+                    if self.server_args.enable_pd_rdma_qos and self.pd_links is None:
                         if register_info.dst_gpu_id < 0:
                             raise RuntimeError(
                                 "PD RDMA QoS requires dst_gpu_id in the Decode "
@@ -1528,6 +1552,14 @@ class MooncakeKVManager(CommonKVManager):
         def decode_thread():
             while True:
                 msg = self.server_socket.recv_multipart()
+                if msg[0] == b"PD_SIGNAL_V1":
+                    if self.pd_links is not None:
+                        try:
+                            self.pd_links.finish(msg[1])
+                        except Exception:
+                            self.pd_links.errors += 1
+                            logger.exception("PD control QP connection failed")
+                    continue
                 if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
                     self._handle_aux_data(msg)
                     continue
@@ -1805,6 +1837,7 @@ class MooncakeKVReceiver(CommonKVReceiver):
         super().__init__(mgr, bootstrap_addr, bootstrap_room)
 
     def _register_kv_args(self):
+        pending = []
         for bootstrap_info in self.bootstrap_infos:
             packed_kv_data_ptrs = b"".join(
                 struct.pack("Q", ptr) for ptr in self.kv_mgr.kv_args.kv_data_ptrs
@@ -1838,6 +1871,13 @@ class MooncakeKVReceiver(CommonKVReceiver):
                 packed_staging_base_ptr = b""
                 staging_total_size_str = b""
 
+            extra = []
+            if self.kv_mgr.pd_links is not None:
+                payload, ready = self.kv_mgr.pd_links.offer(
+                    bootstrap_info, self.kv_mgr.kv_args.kv_data_lens
+                )
+                extra.append(payload)
+                pending.append(ready)
             sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
             with lock:
                 sock.send_multipart(
@@ -1857,8 +1897,14 @@ class MooncakeKVReceiver(CommonKVReceiver):
                         packed_staging_base_ptr,
                         staging_total_size_str,
                         str(self.kv_mgr.kv_args.gpu_id).encode("ascii"),
+                        *extra,
                     ]
                 )
+        # Once per connection, not per request, layer or Decode step.
+        for ready in pending:
+            if not ready.wait(timeout=15):
+                self.kv_mgr.pd_links.errors += 1
+                raise RuntimeError("PD control bootstrap timed out before first KV WRITE")
 
     def send_metadata(
         self,
