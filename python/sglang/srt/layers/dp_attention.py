@@ -7,6 +7,7 @@ from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
+from sglang.srt.disaggregation import pd_probe
 import triton
 import triton.language as tl
 
@@ -501,7 +502,11 @@ def _dp_gather_via_all_reduce(
         inplace_all_reduce(global_tokens, group_name=get_tp_group().unique_name)
 
     else:
+        if pd_probe.GPU is not None:
+            pd_probe.tick(54)
         global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
+        if pd_probe.GPU is not None:
+            pd_probe.tick(55)
 
 
 def _dp_gather_via_all_gather(
@@ -521,7 +526,11 @@ def _dp_gather_via_all_gather(
         get_attention_tp_rank()
     ]
     get_attention_tp_group().reduce_scatter_tensor(scattered_local_tokens, local_tokens)
+    if pd_probe.GPU is not None:
+        pd_probe.tick(50)
     get_tp_group().all_gather_into_tensor(global_tokens, scattered_local_tokens)
+    if pd_probe.GPU is not None:
+        pd_probe.tick(51)
 
 
 def _dp_gather(
@@ -585,7 +594,11 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
         scattered_local_tokens = input.tensor_split(
             get_tensor_model_parallel_world_size()
         )[get_tensor_model_parallel_rank()]
+        if pd_probe.GPU is not None:
+            pd_probe.tick(52)
         get_tp_group().reduce_scatter_tensor(scattered_local_tokens, input)
+        if pd_probe.GPU is not None:
+            pd_probe.tick(53)
         get_attention_tp_group().all_gather_into_tensor(output, scattered_local_tokens)
 
 

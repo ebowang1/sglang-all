@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
+from sglang.srt.disaggregation import pd_probe
 from torch import nn
 
 from sglang.srt.distributed import (
@@ -843,20 +844,28 @@ class LogitsProcessor(nn.Module):
         last position (e.g., extend without input logprobs). The caller should
         guarantee the given hidden_states follow this constraint.
         """
+        if pd_probe.GPU is not None:
+            pd_probe.tick(40)
         hidden_states, local_hidden_states = self._gather_dp_attn_hidden_states(
             hidden_states, logits_metadata
         )
+        if pd_probe.GPU is not None:
+            pd_probe.tick(41)
 
         logits = self._compute_lm_head(hidden_states, lm_head, embedding_bias)
 
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
 
+        if pd_probe.GPU is not None:
+            pd_probe.tick(42)
         if self.do_tensor_parallel_all_gather:
             if self.use_attn_tp_group:
                 logits = self._gather_attn_tp_logits(logits)
             else:
                 logits = tensor_model_parallel_all_gather(logits)
+        if pd_probe.GPU is not None:
+            pd_probe.tick(43)
 
         logits = self._scatter_dp_attn_logits(
             logits, local_hidden_states, logits_metadata

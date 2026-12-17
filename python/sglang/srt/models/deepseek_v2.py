@@ -25,6 +25,7 @@ from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
+from sglang.srt.disaggregation import pd_probe
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
@@ -2137,9 +2138,13 @@ class DeepseekV2DecoderLayer(nn.Module):
             topk_indices = None
         get_attn_tp_context().clear_attn_inputs()
 
+        if pd_probe.GPU is not None and not self.is_layer_sparse:
+            pd_probe.tick(30)
         hidden_states, residual = self.layer_communicator.prepare_mlp(
             hidden_states, residual, forward_batch
         )
+        if pd_probe.GPU is not None and not self.is_layer_sparse:
+            pd_probe.tick(31)
 
         should_allreduce_fusion = (
             self.layer_communicator.should_fuse_mlp_allreduce_with_next_layer(
@@ -2174,6 +2179,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 use_reduce_scatter,
                 gemm_output_zero_allocator,
             )
+        if pd_probe.GPU is not None and not self.is_layer_sparse:
+            pd_probe.tick(32)
 
         if (
             not (self.dsa_enable_prefill_cp or self.mla_enable_prefill_cp)
@@ -2186,6 +2193,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 hidden_states, residual, forward_batch
             )
 
+        if pd_probe.GPU is not None and not self.is_layer_sparse:
+            pd_probe.tick(33)
         return hidden_states, residual, topk_indices
 
     def op_comm_prepare_attn(
