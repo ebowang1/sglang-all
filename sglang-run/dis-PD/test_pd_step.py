@@ -25,6 +25,8 @@ class TestStepPair(unittest.TestCase):
         lines += [f"NIC{34+i}: {h}" for i,h in enumerate(c.HCAS)]
         table="\n".join(lines)
         self.assertEqual(c.check_pix(table),c.GPU_HCAS)
+        self.assertEqual(c.check_pix("\t\033[4m" + table.replace("Affinity", "Affinity\033[0m")),
+                         c.GPU_HCAS)
         for bad in (table.replace("PIX","SYS",1),table.replace("NIC34:", "NIC58:"),
                     table.replace("PIX SYS","PIX PIX",1)):
             with self.assertRaises(ValueError):

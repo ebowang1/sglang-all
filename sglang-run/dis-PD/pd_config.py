@@ -37,6 +37,8 @@ STORE_IB = ",".join(HCAS) if AFFINITY else IB
 
 
 def check_pix(table):
+    # Some nvidia-smi versions underline the headers even when piped.
+    table = re.sub(r"\x1b\[[0-9;]*m", "", table)
     lines = [line.split() for line in table.splitlines() if line.strip()]
     head = next((row for row in lines if row[0] == "GPU0" and "NIC0" in row), [])
     mapping = {row[1]: row[0][:-1] for row in lines
