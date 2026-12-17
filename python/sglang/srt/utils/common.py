@@ -1670,7 +1670,12 @@ def _get_fastapi_request_path(request) -> Tuple[str, bool]:
     for route in request.app.routes:
         match, child_scope = route.matches(request.scope)
         if match == Match.FULL:
-            return route.path, True
+            # FastAPI may retain a nested _IncludedRouter without a path.
+            # Prefer the matched template and avoid raw IDs in metric labels.
+            path = getattr(route, "path", None)
+            if path is None:
+                path = getattr(child_scope.get("route"), "path", "<included>")
+            return path, True
 
     return request.url.path, False
 
