@@ -34,6 +34,7 @@ from torch.distributed import ProcessGroup
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation import pd_probe
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.decode_hicache_mixin import (
@@ -1747,25 +1748,38 @@ class SchedulerDisaggregationDecodeMixin:
 
         while True:
             # Receive requests
+            if pd_probe.DIR:
+                start = pd_probe.begin()
             recv_reqs = self.request_receiver.recv_requests()
             self.process_input_requests(recv_reqs)
+            if pd_probe.DIR:
+                received = time.time_ns()
             self.process_decode_queue()
+            if pd_probe.DIR:
+                queued = time.time_ns()
             if self._engine_paused:
                 continue
 
             # Get the next batch to run
             batch = self.get_next_disagg_decode_batch_to_run()
             self.cur_batch = batch
+            if pd_probe.DIR:
+                chosen = time.time_ns()
 
             # Launch the current batch
             if batch:
                 result = self.run_batch(batch)
+                if pd_probe.DIR:
+                    launched = time.time_ns()
                 self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
 
             # Update last_batch
+            if pd_probe.DIR:
+                pd_probe.end(start, received, queued, chosen, launched if batch else 0,
+                             len(batch.reqs) if batch else -1)
             self.last_batch = batch
 
     @torch.no_grad()
@@ -1779,9 +1793,15 @@ class SchedulerDisaggregationDecodeMixin:
 
         while True:
             # Receive requests
+            if pd_probe.DIR:
+                start = pd_probe.begin()
             recv_reqs = self.request_receiver.recv_requests()
             self.process_input_requests(recv_reqs)
+            if pd_probe.DIR:
+                received = time.time_ns()
             self.process_decode_queue()
+            if pd_probe.DIR:
+                queued = time.time_ns()
             if self._engine_paused:
                 continue
 
@@ -1799,6 +1819,8 @@ class SchedulerDisaggregationDecodeMixin:
                 pop_and_process()
 
             # Launch the current batch
+            if pd_probe.DIR:
+                chosen = time.time_ns()
             if batch:
                 batch_result = self.run_batch(batch)
                 self.result_queue.append((batch.copy(), batch_result))
@@ -1806,6 +1828,8 @@ class SchedulerDisaggregationDecodeMixin:
                 batch_result = None
 
             # Process the last batch
+            if pd_probe.DIR:
+                launched = time.time_ns()
             if self.last_batch:
                 if not disable_overlap_for_batch:
                     pop_and_process()
@@ -1815,6 +1839,9 @@ class SchedulerDisaggregationDecodeMixin:
             # Run sample of the current batch
             # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
             self.launch_batch_sample_if_needed(batch_result)
+            if pd_probe.DIR:
+                pd_probe.end(start, received, queued, chosen, launched,
+                             len(batch.reqs) if batch else -1)
 
             # Update last_batch
             self.last_batch = batch

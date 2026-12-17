@@ -1,0 +1,124 @@
+"""Diagnostic-only, 4 long + 4 arriving requests. Run on the isolated 238 router."""
+import argparse
+import json
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pd_config as c
+import pd_mixed
+import pd_preflight as checks
+import pd_qos_pilot as pilot
+import pd_workload as w
+
+
+def layout(a):
+    waves, spec = w.workload(a)
+    pd_mixed.annotate(spec)
+    spec["schema"] = "pd-write-probe/v1"
+    spec["requests_per_dp"] = 2
+    spec["requests"] = [q for q in spec["requests"] if q["slot"] < 2]
+    for q in spec["requests"]:
+        if q["cohort"] == "A":
+            q["output_target"] = 512
+    return [[job for i,job in enumerate(wave) if i % 4 < 2] for wave in waves], spec
+
+
+def execute(a, waves, d):
+    checks.admit(a, d)
+    jobs, measure = waves
+    rows = d["requests"] = [dict(q, request_id=a.batch+"-"+secrets.token_hex(12),
+        status="not_sent", expected_prefix=0 if q["phase"]=="fill" else d["workload"]["P"])
+        for q in d["workload"]["requests"]]
+    d["stage"] = "fill"
+    for i in range(2):
+        part = rows[i:8:2]
+        pilot.wave(a, jobs[i::2], part, False)
+        w.require(all(r["status"]=="passed" for r in part), "fill error")
+        print("fill", i+1, flush=True)
+    before = checks.drain(a, d, "fill")
+    filled = checks.master("fill", report=d)
+    w.validate_fill_put(d)
+    d["stage"] = "flush"
+    checks.backend_identity(a.batch)
+    with c.request(c.API["prefill"]+"/flush_cache", {}, a.barrier_timeout) as response:
+        w.require(response.read().startswith(b"Cache flushed."), "no flush ACK")
+    after = checks.drain(a, d, "flush")
+    w.validate_flush(before, after, filled, checks.master("flush", report=d))
+    d["stage"] = "measure"
+    rows = rows[8:]
+    trig = pd_mixed.Trigger(d)
+    mono = time.perf_counter()
+    d["clock"] = dict(mono=mono, wall=time.time())
+    for row in rows[::2]:
+        row["scheduled_start_monotonic_s"] = mono
+    gate = threading.Barrier(4)
+    def anchor(i):
+        try:
+            pilot.send(a, measure[i], rows[i], gate, trig)
+        finally:
+            if rows[i]["status"] != "passed" or not trig.ready.is_set():
+                trig.cancel()
+
+    def short(i):
+        row = rows[i]
+        target = trig.state["trigger_s"] + row["offset_ms"]/1000
+        row["scheduled_start_monotonic_s"] = target
+        row["request_id"] = f'{a.batch}-freeze-{d["epoch_ms"]}-{a.width_ms}-'+secrets.token_hex(6)
+        time.sleep(max(0,target-time.perf_counter()))
+        pilot.send(a, measure[i], row)
+
+    print("starting measurement",flush=True)
+    with ThreadPoolExecutor(8) as pool:
+        tasks = [pool.submit(anchor,i) for i in range(0,8,2)]
+        w.require(trig.ready.wait(680) and not trig.failed.is_set(), "A trigger failure")
+        d["epoch_ms"] = round(1000*(trig.state["trigger_s"]-mono+d["clock"]["wall"]))+a.delay_ms
+        print("B wave, pause at", d["epoch_ms"], "ms for", a.width_ms, "ms", flush=True)
+        tasks.extend(pool.submit(short,i) for i in range(1,8,2))
+        for task in tasks:
+            task.result()
+    d["wave"] = w.wave_summary(rows)
+    checks.drain(a,d,"measure")
+    checks.master("measure", report=d)
+    pilot.diagnostics(a,d)
+    w.require(all(r["status"]=="passed" for r in rows),"measurement error")
+    w.verify_prefetch_evidence(d)
+    try:
+        pilot.verify_signals(d)
+    except ValueError as error:
+        d["signal_check_error"] = str(error)
+    d.update(stage="complete",status="diagnostic_only")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--delay-ms", type=int, default=5100)
+    parser.add_argument("--width-ms", type=int, default=2000)
+    parser.add_argument("--run", action="store_true")
+    opts = parser.parse_args()
+    w.require(c.PROBE and 0 <= opts.width_ms <= 3000 and 0 < opts.delay_ms <= 9000,
+              "requires PD_MAIN=1 PD_ARM=full PD_STEP_PROBE=1 and bounded timing")
+    a = pilot.options(["--check"] if opts.run else [])
+    a.delay_ms, a.width_ms = opts.delay_ms, opts.width_ms
+    waves, spec = layout(a)
+    d = dict(schema=spec["schema"], workload=spec, workload_sha256=w.digest(spec),
+             batch=a.batch, settings=c.SETTINGS, barriers=[], storage_master={"snapshots":[]},
+             stage="admission", status="failed", delay_ms=a.delay_ms, width_ms=a.width_ms)
+    if not opts.run:
+        print(json.dumps(spec))
+        return
+    path = c.ROOT / a.batch / "238" / "probe.json"
+    with path.open("x",encoding="utf8") as f:
+        try:
+            execute(a,waves,d)
+        except Exception as e:
+            d["error"]=str(e)
+            raise
+        finally:
+            json.dump(d,f,indent=2,allow_nan=False)
+    print(path,d["status"],d.get("signal_check_error"),flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -44,6 +44,8 @@ require(ARM in ("default", "bounded", "full"), "invalid PD_ARM")
 FULL = ARM == "full"
 MAIN = os.getenv("PD_MAIN", "0") == "1"
 TRACE = os.getenv("PD_MAIN_TRACE", "0") == "1"
+PROBE = os.getenv("PD_STEP_PROBE", "0") == "1"
+require(not PROBE or (MAIN and FULL and not TRACE), "step probe requires main/full without nsys")
 require(not TRACE or MAIN, "PD_MAIN_TRACE requires PD_MAIN=1")
 require(not MAIN or ARM in ("default", "full"), "PD_MAIN compares native default with full")
 BOUNDED = ARM != "default"
@@ -86,6 +88,8 @@ if MAIN:
     require(ARCH == "GlmMoeDsaForCausalLM", "PD_MAIN requires GLM-5")
     require(not FULL or READ_LIMIT == WRITE_LIMIT == 16, "PD_MAIN full uses 16/16 WQEs")
     SETTINGS.update(experiment="glm64k-burst/v1", trace=TRACE, stream_interval=1)
+if PROBE:
+    SETTINGS.update(step_probe=True)
 CONFIG_ID = digest([SETTINGS, ARM])
 SCRIPT_ID = digest({f.name: hashlib.sha256(f.read_bytes()).hexdigest()
                     for f in sorted(HERE.glob("pd_*.py"))})

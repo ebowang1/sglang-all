@@ -1028,6 +1028,10 @@ class SchedulerDisaggregationPrefillMixin:
         page_indices = kv_to_page_indices(kv_indices, page_size)
         if not req.disagg_kv_sender.should_send_kv_chunk(len(page_indices), last_chunk):
             return
+        if os.getenv("SGLANG_PD_STEP_DIR"):
+            from sglang.srt.disaggregation import pd_probe, pd_signal
+
+            pd_probe.arm(req, pd_signal._runtime)
         if (os.getenv("SGLANG_PD_MAIN") == "1" and len(page_indices)
                 and not req.time_stats.pd_first_chunk):
             req.time_stats.pd_first_chunk = time.perf_counter()

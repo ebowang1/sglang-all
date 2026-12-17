@@ -7,6 +7,10 @@ import os
 import threading
 from contextlib import contextmanager
 
+_PROBE = bool(os.getenv("SGLANG_PD_STEP_DIR"))
+if _PROBE:
+    from sglang.srt.disaggregation import pd_probe
+
 REPLY = b"PD_SIGNAL_V1"
 _decode = None
 _runtime = None
@@ -93,8 +97,14 @@ def initialize_decode(device, config):
         mapped = marker.mapped_host_address(counter, host.data_ptr())
 
         def enqueue(pause):
+            if _PROBE:
+                pd_probe.tick(10 if pause else 17)
             marker.write_pd(counter, counter.data_ptr(), mapped, pause)
+            if _PROBE:
+                pd_probe.tick(11 if pause else 18)
 
+        if _PROBE:
+            pd_probe.init(marker, device)
         win = MergedWindow(enqueue, config.first_k_dense_replace, config.moe_layer_freq)
         win.host = host
         win.publisher = PdSignalPublisher(host.data_ptr())
@@ -109,9 +119,13 @@ def current():
 
 @contextmanager
 def forward_guard():
+    if _PROBE:
+        pd_probe.tick((1 << 40) + pd_probe.iteration)
     try:
         yield
     finally:
+        if _PROBE:
+            pd_probe.tick((2 << 40) + pd_probe.iteration)
         if _decode is not None and _decode.active:
             _decode.aborts += 1
             _decode.complete()
@@ -126,6 +140,8 @@ def install(manager):
 
 
 def stats():
+    if _PROBE:
+        pd_probe.dump()
     return _runtime.stats() if _runtime else None
 
 
@@ -147,6 +163,9 @@ class SessionLinks:
         self.lock = threading.Lock()
         self.pending = {}
         self.bound = {}
+        if _PROBE:
+            self.gpu = int(manager.kv_args.gpu_id)
+            self.probe_targets = {}
         self.errors = 0
         if not hasattr(self.engine, "register_pd_write_target"):
             raise RuntimeError("Rebuild Mooncake including pd_write_gate.h")
@@ -191,6 +210,10 @@ class SessionLinks:
                 link.connect(msg["peer"])
             self.engine.register_pd_write_target(session, list(zip(addresses, sizes)),
                                                  self.limit, link)
+            if _PROBE:
+                if registration.dst_gpu_id < 0:
+                    raise ValueError("Missing PD destination GPU")
+                self.probe_targets[session] = registration.dst_gpu_id
             reply = json.dumps(dict(key=msg["key"], peer=link.descriptor() if link else None))
             self.bound[session] = ((payload, tuple(addresses)), reply.encode("ascii"))
             return self.bound[session][1]

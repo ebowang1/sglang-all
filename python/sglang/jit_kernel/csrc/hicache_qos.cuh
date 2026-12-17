@@ -36,6 +36,22 @@ __global__ void mark(uint32_t* ptr, uint32_t value) {
   publish(ptr, value);
 }
 
+// Bounded stream-ordered device clock. No per-token D2H or synchronization.
+__global__ void probe_tick_kernel(unsigned long long* rows, int64_t tag) {
+  unsigned long long ns;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+  auto i = atomicAdd(rows, 1ULL);
+  if (i < 524288) {
+    rows[2*i+2] = ns;
+    rows[2*i+3] = tag;
+  }
+}
+
+inline void probe_tick(tvm::ffi::TensorView anchor, int64_t address, int64_t tag) {
+  host::LaunchKernel(1, 1, anchor.device())(
+      probe_tick_kernel, reinterpret_cast<unsigned long long*>(address), tag);
+}
+
 // Single ordered Decode stream, lifetime-stable addresses during graph replay.
 __global__ void mark_pd(uint64_t* counter, uint64_t* host, bool pause) {
   const uint64_t word = (++*counter << 1) | uint64_t(pause);

@@ -15,6 +15,7 @@ from typing import (
 import torch
 
 from sglang.srt.configs.model_config import get_dsa_index_topk, is_deepseek_dsa
+from sglang.srt.disaggregation import pd_probe
 
 logger = logging.getLogger(__name__)
 from sglang.srt.environ import envs
@@ -1563,6 +1564,7 @@ class DeepseekSparseAttnBackend(
                 f"Unsupported {dsa_impl = } for forward_extend. Consider using an other attention backend."
             )
 
+    @pd_probe.attention_end
     def forward_decode(
         self,
         q: torch.Tensor,

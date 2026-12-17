@@ -88,6 +88,8 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
     if c.MAIN:
         args += ["--stream-interval", "1"]
         env.update(SGLANG_PD_MAIN="1", RDMAV_FORK_SAFE="1")
+        if c.PROBE:
+            env["SGLANG_PD_STEP_DIR"] = str(c.ROOT / batch / node)
         if c.TRACE:
             out = c.ROOT / batch / node
             env["SGLANG_PD_TIMELINE"] = "1"

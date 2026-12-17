@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import random
+import time
+
 from collections import deque
 from contextlib import nullcontext
 from enum import Enum
@@ -11,6 +13,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.srt.disaggregation import pd_probe
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_npu
@@ -111,7 +114,11 @@ def poll_and_all_reduce(
     ):
         _apply_metadata_gate(polls, decode_reqs, metadata_buffers, server_args)
     tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
+    if pd_probe.GPU is not None:
+        start_ns = time.perf_counter_ns()
     dist.all_reduce(tensor_to_reduce, op=dist.ReduceOp.MIN, group=gloo_group)
+    if pd_probe.GPU is not None:
+        pd_probe.add_gloo(time.perf_counter_ns() - start_ns)
     return tensor_to_reduce.tolist()
 
 

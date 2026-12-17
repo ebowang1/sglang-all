@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.prefill_ep_qos import (
     run_with_completion,
 )
 from sglang.srt.disaggregation.pd_signal import current as current_pd_window
+from sglang.srt.disaggregation import pd_probe
 from sglang.srt.utils import (
     get_bool_env_var,
     get_cuda_version,
@@ -703,6 +704,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         window = current_pd_window()
         if window is not None:
             window.dispatch()
+        if pd_probe.DIR:
+            pd_probe.tick(13)
         hidden_states, masked_m, event, hook = self._dispatch_core(
             hidden_states,
             topk_ids,
@@ -729,6 +732,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         hook() if self.return_recv_hook else event.current_stream_wait()
 
+        if pd_probe.DIR:
+            pd_probe.tick(14)
         get_global_expert_distribution_recorder().on_deepep_dispatch_low_latency(
             masked_m
         )
@@ -797,6 +802,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ):
+        if pd_probe.DIR:
+            pd_probe.tick(15)
         hidden_states, event, hook = self._combine_core(
             hidden_states,
             topk_ids,
@@ -815,6 +822,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             self.device_module.current_stream().wait_stream(overlap_args.stream)
 
         # hook/current_stream_wait above enqueued the receive dependency.
+        if pd_probe.DIR:
+            pd_probe.tick(16)
         # Keep PAUSE asserted throughout dispatch_b and the expert GEMMs.
         window = current_pd_window()
         if window is not None:
