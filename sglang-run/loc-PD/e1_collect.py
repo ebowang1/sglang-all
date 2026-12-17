@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 from l3_overlap_report import classify_ep
-from prefill_ep_qos_pilot import digest, require, validate_flush, verify_prefetch_evidence
+from prefill_ep_qos_pilot import digest, require, validate_demotion, validate_flush, verify_prefetch_evidence
 
 ARMS = {"default": "Default", "both": "uniQ(both)", "static": "StaticPrio", "hnd": "DualPath-HND"}
 OPS = ("dispatch", "combine")
@@ -128,7 +128,21 @@ def validate(d):
     require((n == 0 if mode == "flush" else n > 0), "reset mode mismatch")
     phases = ["preflight", "fill"] + (["flush"] if not n else [f"evict_{i}" for i in range(n)])
     barriers = d["barriers"]
-    require([b["after"] for b in barriers] == ["preflight", "fill", phases[-1]], "barrier order")
+    checkpoints = ["preflight", "fill", phases[-1]]
+    host = w.get("host_prefix_len", 0)
+    if host:
+        require(not n and 0 < host < w["P"] and w["storage_prefix_len"] == w["P"] - host
+                and d["collection"]["cache_validation"] == "strict", "invalid mixed plan")
+        warm = [f"warm_{i}" for i in range(w["requests_per_dp"])]
+        phases += warm + ["device_eviction"]
+        checkpoints += [warm[-1], "device_eviction"]
+        for phase in warm:
+            batch = [r for r in d["requests"] if r["phase"] == phase]
+            require(sorted(r["dp_rank"] for r in batch) == list(range(4)) and all(
+                r["status"] == "passed" and r["cache_pass"] and r["prompt_tokens"] == host + 1
+                and r["cache"] == dict(host=0, device=0, storage=host, total=host)
+                for r in batch), "invalid warmup")
+    require([b["after"] for b in barriers] == checkpoints, "barrier order")
     for b in barriers:
         require(b["passed"] and sorted(r["rank"] for r in b["ranks"]) == list(range(4))
                 and all(r["write_drained"] and r["storage_idle"] and not r["active_requests"]
@@ -142,6 +156,9 @@ def validate(d):
     if not n:
         require(d["flush"]["passed"], "flush not verified")
         validate_flush(barriers[1]["ranks"], barriers[2]["ranks"], ss[1], ss[2])
+    if host:
+        require(d["device_eviction"]["passed"], "device eviction not verified")
+        validate_demotion(w, barriers[-2]["ranks"], barriers[-1]["ranks"], ss[-3], ss[-2])
     rows = [r for r in d["requests"] if r["phase"] == "measure"]
     for dp in range(4):
         require(sum(r["dp_rank"] == dp for r in rows) == w["requests_per_dp"], "missing DP sample")
@@ -150,13 +167,17 @@ def validate(d):
         require(mode == "flush" and d.get("prefetch_verified"), "missing READ evidence")
         verify_prefetch_evidence(d)
     else:
-        require(all(r["cache_pass"] and r["cache"]["device"] == r["cache"]["host"] == 0
-                    and r["cache"]["storage"] == w["P"] for r in rows), "cache source mismatch")
+        require(all(r["cache_pass"] and r["cache"]["device"] == 0 and r["cache"]["host"] == host
+                    and r["cache"]["storage"] == w["P"] - host
+                    and (not host or r["cache"]["total"] == w["P"]) for r in rows), "cache source mismatch")
     require(len(rows) == 4 * w["requests_per_dp"] and all(
         r["status"] == "passed" and r["prompt_tokens"] == w["input_len"]
         and r["completion_tokens"] == w["sampling_params"]["max_new_tokens"] for r in rows
     ), "invalid sample or cache source")
-    require(w["P"] / w["input_len"] >= .98, "L3 hit below 98%")
+    if host:
+        require(w["P"] / w["input_len"] >= .95, "mixed hit below 95%")
+    else:
+        require(w["P"] / w["input_len"] >= .98, "L3 hit below 98%")
     return rows
 
 
@@ -201,6 +222,23 @@ def collect(args):
     w, wave = d["workload"], d["wave"]
     n, window = len(rows), wave["window_s"]
     require(window > 0, "invalid window")
+    if "rolling" in w and w.get("host_prefix_len") and w["sampling_params"]["max_new_tokens"] == 1:
+        require(not args.slo_ms and not args.ep, "single-token rolling report only supports TTFT and wave rate")
+        ttft = sorted(r["ttft_ms"] for r in rows)
+        require(all(math.isfinite(t) and t >= 0 for t in ttft), "invalid TTFT")
+        prompt = sum(r["prompt_tokens"] for r in rows)
+        hits = {k: sum(r["cache"][k] for r in rows) / prompt
+                for k in ("device", "host", "storage", "total")}
+        emit(out / "summary.json", dict(
+            arm=d["arm"], run_tag=d["run_tag"], pair=d["pair_fingerprint"], preliminary=True,
+            workload_sha256=d["workload_sha256"], samples=n, window_s=window,
+            wave_service_rate_req_s=n / window, ttft_p50_ms=statistics.median(ttft),
+            ttft_mean_ms=statistics.mean(ttft), hits=hits, tpot_ms=None))
+        with (out / "cdf.csv").open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["F", "TTFT_ms"])
+            writer.writerows((i / n, t) for i, t in enumerate(ttft, 1))
+        return
     x, y = [sorted(r[k] for r in rows) for k in ("ttft_ms", "tpot_ms")]
     require(all(math.isfinite(t) and t >= 0 for t in x + y), "invalid latency")
     prompt = sum(r["prompt_tokens"] for r in rows)

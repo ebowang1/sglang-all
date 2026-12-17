@@ -880,6 +880,17 @@ async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
     )
 
 
+@app.post("/flush_cache_device")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def flush_cache_device():
+    """Drop idle HiCache device copies only. Never fall back to a full reset."""
+    ret = await _global_state.tokenizer_manager.flush_cache(device_only=True)
+    return Response(
+        content="Device cache evicted." if ret.success else "Device eviction rejected.",
+        status_code=200 if ret.success else HTTPStatus.BAD_REQUEST,
+    )
+
+
 @app.post("/add_external_corpus")
 @auth_level(AuthLevel.ADMIN_OPTIONAL)
 async def add_external_corpus(request: Request):

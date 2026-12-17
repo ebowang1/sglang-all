@@ -3564,8 +3564,31 @@ class Scheduler(
 
         return DetachHiCacheStorageReqOutput(success=False, message=msg)
 
-    def flush_cache(self, empty_cache: bool = True):
+    def flush_cache(self, empty_cache: bool = True, *, device_only: bool = False):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+        if device_only:
+            from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+
+            if not (
+                self.enable_hierarchical_cache
+                and self.enable_hicache_storage
+                and (self.server_args.extra_metric_labels or {}).get("qos_build")
+                and self.server_args.hicache_write_policy == "write_through"
+                and self.is_fully_idle()
+            ):
+                return False
+            # Use HiRadix's normal demotion path. Clearing the allocator directly
+            # would leave stale device tree references or destroy the host prefix.
+            cache = self.tree_cache
+            count = cache.evictable_size()
+            if count <= 0:
+                return False
+            result = cache.evict(EvictParams(num_tokens=count))
+            if result.num_tokens_evicted != count or cache.evictable_size() != 0:
+                return False
+            self._hicache_device_epoch = getattr(self, "_hicache_device_epoch", 0) + 1
+            return True
+
         if self.is_fully_idle():
             self.cur_batch = None
             self.last_batch = None
@@ -3616,6 +3639,7 @@ class Scheduler(
             history = getattr(self.tree_cache, "prefetch_diagnostics", None)
             ret["hicache_l2"] = {
                 "flush_epoch": getattr(self, "_hicache_flush_epoch", 0),
+                "device_epoch": getattr(self, "_hicache_device_epoch", 0),
                 "l1_free_tokens": int(self.token_to_kv_pool_allocator.available_size()),
                 "host_free_tokens": int(controller.mem_pool_host.available_size()),
                 "prefetch_tokens_occupied": getattr(controller, "prefetch_tokens_occupied", 0),

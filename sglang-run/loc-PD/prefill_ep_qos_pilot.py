@@ -67,13 +67,19 @@ def workload(a):
     u = a.input_len - p
     mode = getattr(a, "cache_reset_mode", "eviction")
     count = 0 if mode == "flush" else a.evict_count
-    waves = [[] for _ in range(count + 2)]
+    host = getattr(a, "host_prefix_len", 0)
+    waves = [[] for _ in range(count + 2 + (a.requests_per_dp if host else 0))]
     for r in RANKS:
         for session in range(a.requests_per_dp):
             # Session index keeps prefixes, guard tails and new tails disjoint,
             # so N concurrent requests cannot silently collapse into one hit.
             prefix = segment(a, r, "prefix", p, session)
             waves[0].append(("fill", r, prefix + segment(a, r, "guard", PAGE, session)))
+            if host:
+                # One nonmatching token keeps the whole host prefix eligible, but
+                # cannot populate an extra cache page. Warm one session/DP at a time.
+                guard = a.token_base + (prefix[host] - a.token_base + 1) % 64
+                waves[session + 1].append((f"warm_{session}", r, prefix[:host] + [guard]))
             waves[-1].append(("measure", r, prefix + segment(a, r, "new", u, session)))
         for i in range(count):
             waves[i + 1].append((f"evict_{i}", r, segment(a, r, "evict", a.evict_len, i)))
@@ -89,6 +95,9 @@ def workload(a):
             "cache_source": a.cache_source,
             "ranks": list(RANKS), "sampling_params": dict(SAMPLING, max_new_tokens=a.max_new_tokens),
             "requests": manifest}
+    if host:
+        spec["host_prefix_len"] = host
+        spec["storage_prefix_len"] = p - host
     if a.rolling:
         spec["rolling"] = {
             "request_stagger_ms": a.request_stagger_ms,
@@ -457,6 +466,7 @@ def inspect_server(raw, a):
                     f"DP {r}: missing Mooncake storage backup status")
         ranks[r] = {"rank": r,
                     "flush_epoch": l2.get("flush_epoch"),
+                    "device_epoch": l2.get("device_epoch"),
                     "l1_free_tokens": l2.get("l1_free_tokens"),
                     "host_free_tokens": l2.get("host_free_tokens"),
                     "prefetch_tokens_occupied": l2.get("prefetch_tokens_occupied"),
@@ -495,6 +505,8 @@ def admit(a, report):
             require(all(type(row[k]) is int for k in
                         ("flush_epoch", "host_free_tokens", "l1_free_tokens", "prefetch_tokens_occupied")),
                     "flush requires current server with per-DP reset evidence")
+            if a.host_prefix_len:
+                check_mixed_capacity(report["workload"], row)
         elif a.cache_source == "storage":
             # L3 mode must evict the target from both local tiers while leaving
             # the remote Mooncake copy intact. This is a conservative floor.
@@ -650,17 +662,20 @@ def verify_prefetch_evidence(report):
 
 
 def check_meta(meta, row, ids_len, expected_tokens, cache_source, expected_new_tokens=1,
-               *, verify_prefetch=False):
+               *, verify_prefetch=False, host_prefix_len=0):
     counts = meta.get("cached_tokens_details")
     total = meta.get("cached_tokens")
     # A cold request has no details in SGLang. Never infer a missing host/device count for a hit.
     if counts is None and type(total) is int and total == 0:
         counts = {"device": 0, "host": 0}
     counts = counts or {}
+    if host_prefix_len:
+        require(cache_source == "storage" and 0 < host_prefix_len < expected_tokens
+                and not verify_prefetch, "invalid mixed-cache expectation")
     want = {
-        "host": expected_tokens if cache_source == "host" else 0,
+        "host": expected_tokens if cache_source == "host" else host_prefix_len,
         "device": 0,
-        "storage": expected_tokens if cache_source == "storage" else 0,
+        "storage": expected_tokens - host_prefix_len if cache_source == "storage" else 0,
         "total": expected_tokens,
     }
     cache = {"host": counts.get("host"), "device": counts.get("device"),
@@ -684,6 +699,8 @@ def check_meta(meta, row, ids_len, expected_tokens, cache_source, expected_new_t
 def send_one(a, spec, job, row, gate):
     phase, rank, ids = job
     measure = phase == "measure"
+    host = spec.get("host_prefix_len", 0)
+    expected = spec["P"] if measure else host if phase.startswith("warm_") else 0
     row.update(status="failed", ttft_ms=None, tpot_ms=None, cache=None, cache_pass=None, error=None)
     meta = {}
     try:
@@ -717,12 +734,13 @@ def send_one(a, spec, job, row, gate):
             if first_token_ts is not None:
                 row["tpot_ms"] = compute_tpot(
                     first_token_ts, row["end_monotonic_s"], meta["completion_tokens"])
+        options = {}
+        if measure and host:
+            options["host_prefix_len"] = host
         if measure and getattr(a, "verify_prefetch", False):
-            check_meta(meta, row, len(ids), spec["P"], spec["cache_source"],
-                       a.max_new_tokens, verify_prefetch=True)
-        else:
-            check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"],
-                       a.max_new_tokens if measure else 1)
+            options["verify_prefetch"] = True
+        check_meta(meta, row, len(ids), expected, spec["cache_source"],
+                   a.max_new_tokens if measure else 1, **options)
         row["status"] = "passed"
     except Exception as exc:
         row["error"] = f"{type(exc).__name__}: {exc}"
@@ -730,7 +748,8 @@ def send_one(a, spec, job, row, gate):
             # A truncated stream may already contain useful observations; keep them
             # without accepting the failed request or including it in a valid rate.
             try:
-                check_meta(meta, row, len(ids), spec["P"] if measure else 0, spec["cache_source"])
+                check_meta(meta, row, len(ids), expected, spec["cache_source"],
+                           a.max_new_tokens if measure else 1, host_prefix_len=host if measure else 0)
             except (ValueError, AttributeError, TypeError):
                 pass
     finally:
@@ -778,6 +797,52 @@ def flush_local(a, report, cfg):
     barrier(a, cfg, report, "flush")
     after = master_snapshot(a, report, "flush", drained=True)
     validate_flush(before["ranks"], report["barriers"][-1]["ranks"], fill, after)
+    evidence["passed"] = True
+
+
+def check_mixed_capacity(spec, row):
+    dp = row["rank"]
+    host, n = spec["host_prefix_len"], spec["requests_per_dp"]
+    in_flight = (spec.get("rolling") or spec.get("poisson") or {}).get("max_inflight", n)
+    page_budget = math.ceil((spec["input_len"] + spec["sampling_params"]["max_new_tokens"]) / PAGE) * PAGE
+    require(type(row.get("device_epoch")) is int, f"DP {dp}: need device-only eviction support")
+    require(row["l1_capacity"] >= max(n * host, in_flight * page_budget),
+            f"DP {dp}: insufficient GPU KV for warming or concurrent inputs")
+    require(row["host_capacity"] >= n * page_budget,
+            f"DP {dp}: insufficient L2 for all prefixes and prefetch staging")
+    limit = row.get("prefetch_capacity_limit")
+    require(positive_int(limit) and (in_flight - 1) * (spec["input_len"] - host) < limit,
+            f"DP {dp}: prefetch budget too small for concurrency")
+
+
+def validate_demotion(spec, before, after, warm, demoted):
+    target = spec["requests_per_dp"] * spec["host_prefix_len"]
+    for rows in (before, after):
+        require([r["rank"] for r in rows] == list(RANKS), "missing DP device eviction evidence")
+    for prev, now in zip(before, after):
+        require(now["device_epoch"] == prev["device_epoch"] + 1
+                and now["flush_epoch"] == prev["flush_epoch"]
+                and now["l1_free_tokens"] >= now["l1_capacity"]
+                and now["l1_free_tokens"] - prev["l1_free_tokens"] == target
+                and prev["host_free_tokens"] == now["host_free_tokens"] == now["host_capacity"] - target
+                and now["prefetch_tokens_occupied"] == 0,
+                f"DP {now['rank']}: expected {target} tokens retained only in L2")
+    for key in (*MASTER_GAUGE_KEYS, "master_batch_put_end_items_total"):
+        require(warm["metrics"][key] == demoted["metrics"][key], f"L3 changed during demotion: {key}")
+    require(warm["segments"] == demoted["segments"], "L3 segments changed during demotion")
+
+
+def demote_warm_prefixes(a, report, cfg):
+    before = report["barriers"][-1]
+    warm = report["storage_master"]["snapshots"][-1]
+    evidence = report["device_eviction"] = {"passed": False}
+    require(before["passed"] and before["after"] == warm["phase"]
+            and warm["phase"].startswith("warm_"), "need drained host warmup")
+    body = post_text(a, "/flush_cache_device", {}, timeout=a.barrier_timeout)
+    require(body.startswith("Device cache evicted."), "device eviction not acknowledged")
+    barrier(a, cfg, report, "device_eviction")
+    after = master_snapshot(a, report, "device_eviction", drained=True)
+    validate_demotion(report["workload"], before["ranks"], report["barriers"][-1]["ranks"], warm, after)
     evidence["passed"] = True
 
 
@@ -976,6 +1041,8 @@ def _run_waves(a, report, waves, cfg):
                 validate_fill_put(report)
             require(all(row["status"] == "passed" for row in rows),
                     "; ".join(f"{row['phase']}:DP{row['routed_dp_rank']} {row['error']}" for row in rows if row["error"]))
+            if wi == len(waves) - 2 and spec.get("host_prefix_len"):
+                demote_warm_prefixes(a, report, cfg)
             if wi == 0 and a.cache_reset_mode == "flush":
                 flush_local(a, report, cfg)
     assert cursor == len(report["requests"])
@@ -1004,6 +1071,8 @@ def main(argv=None):
     parser.add_argument("--hit-ratio", type=float, help="按目标命中率向上对齐 prefix 到 64 的倍数；与 --prefix-len 互斥，例如 0.98")
     parser.add_argument("--cache-reset-mode", choices=("eviction", "flush"), default="eviction",
                         help="flush: storage only, reset dedicated server after drained fill")
+    parser.add_argument("--host-prefix-len", type=int, default=0,
+                        help="storage + flush: stage this many prefix tokens in L2, rest in L3")
     parser.add_argument("--verify-prefetch", action="store_true",
                         help="draft only: verify full L3 READ and total hit, preserve reported tiers")
     parser.add_argument("--require-prefetch-diag", action="store_true",
@@ -1088,6 +1157,12 @@ def main(argv=None):
     if (a.prefix_len is not None and
             (a.prefix_len % PAGE or a.prefix_len <= 0 or a.prefix_len >= a.input_len)):
         parser.error("--prefix-len must be a positive multiple of 64 smaller than --input-len")
+    if a.host_prefix_len:
+        p = (derived_prefix if a.hit_ratio is not None else
+             a.prefix_len if a.prefix_len is not None else a.input_len * 19 // 20)
+        if (a.cache_source != "storage" or a.cache_reset_mode != "flush" or a.verify_prefetch
+                or not 0 < a.host_prefix_len < p or a.host_prefix_len % PAGE or p % PAGE):
+            parser.error("--host-prefix-len needs strict storage + flush and two positive page-aligned tiers")
     try:
         out = open(a.output, "x", encoding="utf-8") if a.output else nullcontext(sys.stdout)
     except OSError as exc:

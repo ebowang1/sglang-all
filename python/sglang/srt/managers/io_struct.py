@@ -1309,6 +1309,7 @@ class ClearHiCacheReqOutput(BaseReq):
 @dataclass
 class FlushCacheReqInput(BaseReq):
     timeout_s: Optional[float] = None
+    device_only: bool = False
 
 
 @dataclass

@@ -12,7 +12,7 @@ class SchedulerFlushWrapper:
     def __init__(
         self,
         *,
-        flush_cache: Callable[[], bool],
+        flush_cache: Callable[..., bool],
         is_fully_idle: Callable[[], bool],
         ipc_channels: SchedulerIpcChannels,
     ) -> None:
@@ -29,6 +29,11 @@ class SchedulerFlushWrapper:
             )
 
         timeout_s = float(recv_req.timeout_s or 0.0)
+        if getattr(recv_req, "device_only", False):
+            # An idle-only demotion must never enter the deferred full-reset path.
+            return FlushCacheReqOutput(
+                success=timeout_s == 0 and self._flush_cache(device_only=True)
+            )
         if timeout_s <= 0.0:
             return FlushCacheReqOutput(success=self._flush_cache())
 
