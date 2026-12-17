@@ -66,22 +66,25 @@ fi
 if [[ "$cache_source" == storage ]]; then
     [[ -n "$arm" ]] || fail 'storage mode requires an explicit arm'
     : "${MOONCAKE_MASTER:?set MOONCAKE_MASTER to host:port}"
+    export MOONCAKE_PROTOCOL="${MOONCAKE_PROTOCOL:-rdma}"
+    export RDMA_QOS_DIRECTION="${RDMA_QOS_DIRECTION:-read}"
+    case "$RDMA_QOS_DIRECTION" in
+        read|write|all) ;;
+        *) fail 'RDMA_QOS_DIRECTION must be read, write or all';;
+    esac
     if [[ "$arm" == rdma || "$arm" == both ]]; then
         : "${RDMA_QOS_TARGETS:?set comma-separated TransferEngine agents}"
-        export RDMA_QOS_DIRECTION="${RDMA_QOS_DIRECTION:-read}"
-        # Eight local TP processes share the L3 NIC. Keep Default unchanged.
-        if [[ "$RDMA_QOS_DIRECTION" == read ]]; then
-            export SGLANG_L3_QOS_LOCAL_RANKS=8
-            export MAX_OUTSTANDING_WQE="${MAX_OUTSTANDING_WQE:-24}"
-            [[ "$MAX_OUTSTANDING_WQE" =~ ^[1-9][0-9]{0,4}$ ]] && (( MAX_OUTSTANDING_WQE <= 65535 )) || fail 'invalid MAX_OUTSTANDING_WQE'
-            printf '[start] L3 READ local_ranks=8 max_outstanding_wqe=%s per engine\n' "$MAX_OUTSTANDING_WQE"
-        fi
-        case "$RDMA_QOS_DIRECTION" in
-            read|write|all) ;;
-            *) fail 'RDMA_QOS_DIRECTION must be read, write or all';;
-        esac
     fi
-    export MOONCAKE_PROTOCOL="${MOONCAKE_PROTOCOL:-rdma}"
+    # Control the READ budget independently of the pause flags. Each new
+    # Store launch has new handshake ports, including on the baseline.
+    if [[ "$MOONCAKE_PROTOCOL" == rdma && "$RDMA_QOS_DIRECTION" == read ]]; then
+        : "${RDMA_QOS_TARGETS:?supply Store handshake agents for the shared READ budget}"
+        export MAX_OUTSTANDING_WQE="${MAX_OUTSTANDING_WQE:-16}"
+        [[ "$MAX_OUTSTANDING_WQE" =~ ^[1-9][0-9]{0,4}$ ]] && (( MAX_OUTSTANDING_WQE <= 65535 )) || fail 'invalid MAX_OUTSTANDING_WQE'
+        export SGLANG_L3_QOS_LOCAL_RANKS=8
+        export SGLANG_HICACHE_MOONCAKE_REUSE_TE=1
+        printf '[start] L3 READ local_ranks=8 max_outstanding_wqe=%s per engine\n' "$MAX_OUTSTANDING_WQE"
+    fi
     PYTHON_BIN="${PYTHON_BIN:-python3}"
     extra_config=$("$PYTHON_BIN" - "$NODE_RANK" <<'PY'
 import json
@@ -99,6 +102,10 @@ cfg = {
     "check_server": os.environ.get("MOONCAKE_CHECK_SERVER", "true").lower() == "true",
 }
 targets = [item.strip() for item in os.environ.get("RDMA_QOS_TARGETS", "").split(",") if item.strip()]
+if cfg["protocol"] == "rdma" and os.environ["RDMA_QOS_DIRECTION"] == "read":
+    if not targets or len(targets) != len(set(targets)):
+        raise SystemExit("expected distinct L3 READ target agents")
+    cfg["l3_read_wqe_limit"] = int(os.environ["MAX_OUTSTANDING_WQE"])
 if targets:
     cfg["rdma_qos_targets"] = targets
     cfg["rdma_qos_local_dev"] = os.environ.get("RDMA_QOS_LOCAL_DEV", "cpu:0")

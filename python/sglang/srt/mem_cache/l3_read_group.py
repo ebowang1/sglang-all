@@ -30,7 +30,7 @@ def launch_group(args):
 class ReadGroup:
     def __init__(self, tp_rank, register):
         self.ranks = int(os.environ["SGLANG_L3_QOS_LOCAL_RANKS"])
-        self.limit = int(os.getenv("MAX_OUTSTANDING_WQE", "24"))
+        self.limit = int(os.getenv("MAX_OUTSTANDING_WQE", "16"))
         if not 1 <= self.limit <= 65535 or not 1 <= self.ranks <= 64:
             raise ValueError("invalid L3 READ group size or max_outstanding_wqe")
         if _PATH not in os.environ:

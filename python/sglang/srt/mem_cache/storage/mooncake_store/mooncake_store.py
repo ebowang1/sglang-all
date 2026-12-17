@@ -251,6 +251,7 @@ class MooncakeBaseStore:
     def __init__(self):
         self.store = None
         self.config = None
+        self.l3_read_wqe_limit = None
         self.enable_hicache_l3_rdma_qos = False
         try:
             from sglang.srt.server_args import get_global_server_args
@@ -304,9 +305,9 @@ class MooncakeBaseStore:
         try:
             ret_code = self.store.register_buffer(ptr, size, "cpu:0")
         except TypeError as err:
-            if self.enable_hicache_l3_rdma_qos:
+            if self.enable_hicache_l3_rdma_qos or self.l3_read_wqe_limit is not None:
                 raise RuntimeError(
-                    "--enable-hicache-l3-rdma-qos requires Mooncake "
+                    "L3 READ limits and pause rules require Mooncake "
                     "register_buffer(ptr, size, location) support."
                 ) from err
             logger.warning(
@@ -418,6 +419,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         f"Failed to parse device_name as JSON: {device_name}"
                     )
                     device_name = ""
+            self.l3_read_wqe_limit = (extra_config or {}).get("l3_read_wqe_limit")
+            if self.l3_read_wqe_limit is not None:
+                if (
+                    self.config.standalone_storage
+                    or type(self.l3_read_wqe_limit) is not int
+                    or not 1 <= self.l3_read_wqe_limit <= 65535
+                ):
+                    raise ValueError("L3 READ limit requires a shared engine and 1..65535 credits")
             if self.config.standalone_storage:
                 if not isinstance(mem_pool.allocator, MooncakeHostTensorAllocator):
                     raise RuntimeError(
@@ -454,9 +463,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     and self.config.metadata_server == "P2PHANDSHAKE"
                     and self.config.protocol == "rdma"
                 )
-                if self.enable_hicache_l3_rdma_qos and not reuse_shared_engine:
+                if not reuse_shared_engine and (
+                    self.enable_hicache_l3_rdma_qos or self.l3_read_wqe_limit is not None
+                ):
                     raise RuntimeError(
-                        "--enable-hicache-l3-rdma-qos requires reusing an "
+                        "L3 READ limits and pause rules require reusing an "
                         "initialized shared Mooncake transfer engine with a "
                         "matching IB device and P2PHANDSHAKE/rdma configuration."
                     )
@@ -528,6 +539,24 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     local_dev=qos_config.get("rdma_qos_local_dev", "cpu:0"),
                     remote_dev=qos_config.get("rdma_qos_remote_dev", "cpu:0"),
                     direction=qos_config.get("rdma_qos_direction", "read"),
+                )
+
+            if self.l3_read_wqe_limit is not None:
+                shared = self._shared_mooncake_transfer_engine
+                if not self.enable_hicache_l3_rdma_qos:
+                    from sglang.srt.mem_cache.l3_rdma_qos import register_limit_only
+
+                    register_limit_only(
+                        shared, extra_config.get("rdma_qos_targets"), self.l3_read_wqe_limit
+                    )
+                actual = shared.engine.l3_read_group_stats()["max_outstanding_wqe"]
+                if actual != self.l3_read_wqe_limit:
+                    raise RuntimeError(
+                        f"Expected L3 READ WQE limit {self.l3_read_wqe_limit}, got {actual}"
+                    )
+                logger.info(
+                    "L3 READ budget verified gpu=%s limit=%s pause=%s",
+                    shared.gpu_id, actual, self.enable_hicache_l3_rdma_qos,
                 )
 
             self.enable_storage_metrics = False

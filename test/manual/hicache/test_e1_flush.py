@@ -207,6 +207,31 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(d, plan("flush", "both", 27))
         self.assertNotEqual(d, plan("eviction", "default", 1))
 
+    def test_read_budget_mismatch_between_dps(self):
+        raw = server(0, self.diag)
+        raw["hicache_storage_backend_extra_config"]["l3_read_wqe_limit"] = 16
+        state = raw["internal_states"][0]
+        state["hicache_storage_backend_extra_config"] = json.dumps({"l3_read_wqe_limit": 24})
+        a = NS(arm="default", model=pilot.BASE_MODEL, cache_source="storage")
+        with self.assertRaisesRegex(Exception, "l3_read_wqe_limit"):
+            pilot.inspect_server(raw, a)
+
+    def test_common_read_budget_in_pair_identity(self):
+        raw = server(0, self.diag)
+        extra = raw["hicache_storage_backend_extra_config"]
+        a = NS(arm="default", model=pilot.BASE_MODEL, cache_source="storage")
+        extra["l3_read_wqe_limit"] = 16
+        extra["rdma_qos_targets"] = ["host:1234"]
+        cfg = pilot.settings(raw, a)
+        self.assertEqual(cfg["l3_read_wqe_limit"], 16)
+        extra["rdma_qos_targets"] = ["host:4567"]
+        self.assertEqual(cfg, pilot.settings(raw, a))
+        extra["l3_read_wqe_limit"] = 24
+        self.assertNotEqual(cfg, pilot.settings(raw, a))
+        extra["l3_read_wqe_limit"] = 0
+        with self.assertRaisesRegex(Exception, "invalid L3 READ WQE limit"):
+            pilot.settings(raw, a)
+
     def test_cross_mode_pair_rejected(self):
         d = self.execute()
         self.args.baseline = self.path

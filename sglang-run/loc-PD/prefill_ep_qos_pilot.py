@@ -322,6 +322,18 @@ GRAPH_PHASES = ("decode", "prefill")
 RESOLVED_AT_RUNTIME = ("prefill_attention_backend", "decode_attention_backend")
 
 
+def read_budget(raw):
+    """Compare the limit across ranks and arms, excluding dynamic Store ports."""
+    extra = raw.get("hicache_storage_backend_extra_config") or {}
+    if isinstance(extra, str):
+        extra = json.loads(extra)
+    if not isinstance(extra, dict) or "l3_read_wqe_limit" not in extra:
+        return {}
+    limit = extra["l3_read_wqe_limit"]
+    require(positive_int(limit) and limit <= 65535, "invalid L3 READ WQE limit")
+    return {"l3_read_wqe_limit": limit}
+
+
 def identity_of(raw):
     """Extract the arm-relevant settings that are stable across head and DP."""
     cfg = {k: canonical(raw[k]) for k in (*FIXED, "model_path", *PAIR_KEYS)
@@ -330,6 +342,7 @@ def identity_of(raw):
     # pass as part of this arm's server.
     for key in ("enable_prefill_ep_qos", "hicache_nic_h2d", "enable_hicache_l3_rdma_qos"):
         cfg[key] = canonical(raw.get(key))
+    cfg.update(read_budget(raw))
     graph = cfg.get("cuda_graph_config") or {}
     cfg["cuda_graph_config"] = {
         phase: {"backend": (graph.get(phase) or {}).get("backend")}
@@ -400,6 +413,8 @@ def settings(raw, a):
     build = raw["extra_metric_labels"]["qos_build"]
     require(isinstance(build, str) and re.fullmatch(r"[0-9a-f]{64}", build), "missing/invalid qos_build SHA256")
     cfg["qos_build"] = build
+    if a.cache_source == "storage":
+        cfg.update(read_budget(raw))
     return cfg
 
 

@@ -115,6 +115,7 @@ class TestMooncakeRdmaQos(unittest.TestCase):
             self, "registered_engine", (args, kwargs)
         )
 
+        l3_qos.register_limit_only = lambda *args: setattr(self, "limit_args", args)
         modules = {
             "torch": fake_torch,
             "requests": types.ModuleType("requests"),
@@ -192,6 +193,32 @@ class TestMooncakeRdmaQos(unittest.TestCase):
                 args, _ = self.created_stores[-1].setup_calls[0]
                 self.assertEqual(args[0], "local-host")
                 self.assertIsNone(args[7])
+
+    def test_common_read_budget_independent_of_pause(self):
+        agents = ["store-a:1234", "store-b:1234"]
+        extra = {"rdma_qos_targets": agents, "l3_read_wqe_limit": 16}
+        self.shared_engine.gpu_id = 0
+        self.shared_engine.engine = SimpleNamespace(
+            l3_read_group_stats=lambda: {"max_outstanding_wqe": 16}
+        )
+        self._make_store(extra_config=extra)
+        self.assertEqual(self.limit_args, (self.shared_engine, agents, 16))
+        self.assertFalse(hasattr(self, "registered_engine"))
+        del self.limit_args
+        self.server_args.enable_hicache_l3_rdma_qos = True
+        self._make_store(extra_config=extra)
+        self.assertFalse(hasattr(self, "limit_args"))
+        self.assertEqual(self.registered_engine[0][1], agents)
+        self.shared_engine.engine.l3_read_group_stats = lambda: {"max_outstanding_wqe": 24}
+        for enabled in (False, True):
+            self.server_args.enable_hicache_l3_rdma_qos = enabled
+            with self.assertRaisesRegex(RuntimeError, "limit 16, got 24"):
+                self._make_store(extra_config=extra)
+
+    def test_budget_without_shared_engine_fails_even_on_default(self):
+        self.shared_engine = None
+        with self.assertRaisesRegex(RuntimeError, "shared Mooncake transfer engine"):
+            self._make_store(extra_config={"l3_read_wqe_limit": 16})
 
     def test_qos_rejects_missing_or_mismatched_shared_engine(self):
         self.server_args.enable_hicache_l3_rdma_qos = True
@@ -336,6 +363,30 @@ class TestL3RdmaWatcherLifecycle(unittest.TestCase):
 
     def _shared_engine(self, engine):
         return SimpleNamespace(gpu_id=0, engine=engine)
+
+    def test_limit_only_has_zero_slots_and_no_watcher(self):
+        import mmap
+        import os
+
+        engine = self.FakeEngine()
+        shared = self._shared_engine(engine)
+        def configure(fd, count, limit, targets):
+            self.assertEqual((count, limit, targets), (8, 16, ["a:1", "b:2"]))
+            self.view = mmap.mmap(fd, mmap.PAGESIZE, access=mmap.ACCESS_READ)
+            self.addCleanup(self.view.close)
+
+        engine.configure_l3_read_group = configure
+        engine.l3_read_group_stats = lambda: {"max_outstanding_wqe": 16}
+        with patch.dict(os.environ, {"SGLANG_L3_QOS_LOCAL_RANKS": "8"}):
+            self.l3.register_limit_only(shared, ["a:1", "b:2"], 16)
+            self.assertEqual(self.view[:512], bytes(512))
+            self.assertEqual(self.l3.read_group_snapshot()[0]["max_outstanding_wqe"], 16)
+            self.assertFalse(engine.active)
+            self.assertEqual(engine.register_calls, [])
+            with self.assertRaises(ValueError):
+                self.l3.register_limit_only(shared, [], 16)
+            with self.assertRaises(ValueError):
+                self.l3.register_limit_only(shared, ["a:1"], 0)
 
     def test_same_engine_reregistration_keeps_new_watcher_active(self):
         engine = self.FakeEngine()

@@ -12,6 +12,7 @@ from threading import RLock
 
 logger = logging.getLogger(__name__)
 _engines = {}
+_limit_only = {}
 _rule_groups = {}
 _lock = RLock()
 
@@ -65,6 +66,29 @@ def _normalize_rules(rules):
     if not normalized:
         raise ValueError("Mooncake RDMA QoS requires at least one pause rule")
     return normalized
+
+
+def register_limit_only(shared_engine, targets, limit):
+    """Use the same Mooncake READ gate with no GPU publisher or watcher."""
+    import mmap
+    import os
+    import tempfile
+
+    ranks = int(os.environ.get("SGLANG_L3_QOS_LOCAL_RANKS", "1"))
+    if not 1 <= ranks <= 64 or type(limit) is not int or not 1 <= limit <= 65535:
+        raise ValueError("Invalid L3 READ group size or WQE limit")
+    if not isinstance(targets, list):
+        raise ValueError("Expected a list of L3 READ targets")
+    rules = _normalize_rules([("cpu:0", t, "cpu:0", "read") for t in targets])
+    # The C++ binding retains its own read-only mapping. The anonymous page
+    # stays zero for this engine's lifetime, even when SM copy QoS is active.
+    with tempfile.TemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None) as page:
+        page.truncate(mmap.PAGESIZE)
+        shared_engine.engine.configure_l3_read_group(
+            page.fileno(), ranks, limit, [r[1] for r in rules]
+        )
+    with _lock:
+        _limit_only[shared_engine.gpu_id] = shared_engine
 
 
 def register_engine(
@@ -169,7 +193,7 @@ def read_group_snapshot():
                 **shared.engine.l3_read_group_stats(),
                 "watcher_errors": shared.engine.pause_watcher_errors(),
             }
-            for gpu, shared in _engines.items()
+            for gpu, shared in {**_limit_only, **_engines}.items()
             if hasattr(shared.engine, "l3_read_group_stats")
         }
 
@@ -184,6 +208,7 @@ def _unregister_all() -> None:
     with _lock:
         engines = list(_engines.values())
         _engines.clear()
+        _limit_only.clear()
         _rule_groups.clear()
     for engine in engines:
         try:
