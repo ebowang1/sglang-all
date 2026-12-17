@@ -152,6 +152,18 @@ class MainPair(unittest.TestCase):
 
 
 class Trace(unittest.TestCase):
+    def test_cold_pool_lazy_segment_metrics(self):
+        cluster = fixtures.FakeCluster()
+        def metrics():
+            return "\n".join(line for line in cluster.metrics().decode().splitlines()
+                             if not line.startswith("segment_allocated_bytes"))
+        _, segments = w.parse_master_metrics(metrics())
+        self.assertEqual(len(segments), 2)
+        self.assertTrue(all(v["segment_allocated_bytes"] == 0 for v in segments.values()))
+        cluster.puts = 1
+        with self.assertRaises(ValueError):
+            w.parse_master_metrics(metrics())
+
     def test_scheduler_timestamps_through_detokenizer(self):
         # Load production time stats without the GPU runtime and its collectors.
         path = c.REPO / "python/sglang/srt/observability/req_time_stats.py"

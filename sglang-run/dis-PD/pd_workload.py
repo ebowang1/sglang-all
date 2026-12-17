@@ -146,6 +146,13 @@ def parse_master_metrics(text):
             values[name] = int(value)
     missing = [name for name in MASTER_VALUE_KEYS if name not in values]
     require(not missing, f"Mooncake metrics missing required counters: {missing}")
+    # Mooncake creates per-segment allocation gauges lazily on the first PUT.
+    # Only infer zeros when the global counters prove that the pool is empty.
+    if values["master_allocated_bytes"] == 0 and values["master_key_count"] == 0:
+        for item in segments.values():
+            require(item.get("segment_allocated_bytes", 0) == 0,
+                    "nonzero segment allocation in an empty pool")
+            item.setdefault("segment_allocated_bytes", 0)
     require(segments and all(len(item) == 2 for item in segments.values()),
             "Mooncake metrics missing segment allocated/total bytes")
     return values, segments
