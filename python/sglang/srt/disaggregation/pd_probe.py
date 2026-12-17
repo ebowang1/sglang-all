@@ -26,6 +26,8 @@ def arm(req, links):
         return
     ms, duration, _ = req.rid[len(prefix):].split("-", 2)
     epoch, width = int(ms)/1000, int(duration)/1000
+    if not links.remote and width:
+        raise ValueError("Default-WQE16 cannot issue a forced pause")
     if not (0 <= width <= 3 and -15 <= epoch-time.time() <= 10):
         raise ValueError("Invalid diagnostic interval")
     with links.lock:
@@ -76,7 +78,8 @@ def observe(links, targets, epoch, width, rid):
             finally:
                 set_gate(False)
                 log("resume")
-        for _ in range(180):
+        # In passive comparisons cover the entire B transfer, including its tail.
+        for _ in range(180 if width else 720):
             time.sleep(.025)
             log("after")
 

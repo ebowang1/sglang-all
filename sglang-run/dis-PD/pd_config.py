@@ -45,9 +45,10 @@ FULL = ARM == "full"
 MAIN = os.getenv("PD_MAIN", "0") == "1"
 TRACE = os.getenv("PD_MAIN_TRACE", "0") == "1"
 PROBE = os.getenv("PD_STEP_PROBE", "0") == "1"
-require(not PROBE or (MAIN and FULL and not TRACE), "step probe requires main/full without nsys")
+require(not PROBE or (MAIN and ARM in ("bounded", "full") and not TRACE),
+        "step probe requires main bounded/full without nsys")
 require(not TRACE or MAIN, "PD_MAIN_TRACE requires PD_MAIN=1")
-require(not MAIN or ARM in ("default", "full"), "PD_MAIN compares native default with full")
+require(not MAIN or PROBE or ARM in ("default", "full"), "PD_MAIN compares native default with full")
 BOUNDED = ARM != "default"
 READ_LIMIT = int(os.getenv("PD_READ_WQE", "16")) if BOUNDED else 0
 WRITE_LIMIT = int(os.getenv("PD_WRITE_WQE", "16")) if BOUNDED else 0
@@ -86,7 +87,7 @@ SETTINGS.update(read_limit=READ_LIMIT, write_limit=WRITE_LIMIT, signal_gid=GID,
                 python_roots=LIB_ROOTS, library_dirs=LIB_DIRS, master_bin=MASTER_BIN)
 if MAIN:
     require(ARCH == "GlmMoeDsaForCausalLM", "PD_MAIN requires GLM-5")
-    require(not FULL or READ_LIMIT == WRITE_LIMIT == 16, "PD_MAIN full uses 16/16 WQEs")
+    require(not BOUNDED or READ_LIMIT == WRITE_LIMIT == 16, "PD_MAIN bounded/full requires 16/16 WQEs")
     SETTINGS.update(experiment="glm64k-burst/v1", trace=TRACE, stream_interval=1)
 if PROBE:
     SETTINGS.update(step_probe=True)

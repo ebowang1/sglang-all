@@ -81,10 +81,9 @@ class MergedWindow:
             self.active = False
 
 
-def initialize_decode(device, config):
+def initialize_decode(device, config, *, remote=True):
     global _decode
     import torch
-    from mooncake.engine import PdSignalPublisher
     from sglang.jit_kernel.hicache_qos import _marker_module
 
     if _decode is not None:
@@ -92,6 +91,22 @@ def initialize_decode(device, config):
     with torch.cuda.device(device):
         # Graph replay must increment on the GPU, not in the Python capture.
         marker = _marker_module()
+        if not remote:
+            if not _PROBE:
+                raise ValueError("Timing-only markers require a step probe")
+            # Keep identical GPU timing boundaries without writing the host
+            # control word, creating a control QP, or starting a publisher.
+            pd_probe.init(marker, device)
+
+            def timestamps(pause):
+                pd_probe.tick(10 if pause else 17)
+                pd_probe.tick(11 if pause else 18)
+
+            _decode = MergedWindow(timestamps, config.first_k_dense_replace, config.moe_layer_freq)
+            return _decode
+
+        from mooncake.engine import PdSignalPublisher
+
         counter = torch.zeros(1, dtype=torch.int64, device=device)
         host = torch.zeros(1, dtype=torch.int64, pin_memory=True)
         mapped = marker.mapped_host_address(counter, host.data_ptr())

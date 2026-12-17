@@ -39,6 +39,8 @@ def options(argv=None):
                             poisson_rate=None)
     a = parser.parse_args(argv)
     if c.MAIN:
+        if c.PROBE and a.run:
+            parser.error("use pd_step_test.py --run for step probes")
         try:
             mixed.configure(a)
         except ValueError as exc:

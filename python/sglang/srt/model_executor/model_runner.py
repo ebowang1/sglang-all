@@ -564,11 +564,14 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Stored for later use by alloc_memory_pool().
         self.pre_model_load_memory = self.init_torch_distributed()
         self.pd_ep_window = None
-        if (server_args.enable_pd_remote_signal
+        timing_only = server_args.pd_write_wqe_limit and os.getenv("SGLANG_PD_STEP_DIR")
+        if ((server_args.enable_pd_remote_signal or timing_only)
                 and server_args.disaggregation_mode == "decode" and not self.is_draft_worker):
             from sglang.srt.disaggregation.pd_signal import initialize_decode
 
-            self.pd_ep_window = initialize_decode(self.gpu_id, self.model_config.hf_config)
+            self.pd_ep_window = initialize_decode(
+                self.gpu_id, self.model_config.hf_config, remote=server_args.enable_pd_remote_signal
+            )
         if (
             server_args.enable_prefill_ep_qos
             or server_args.enable_hicache_l3_rdma_qos

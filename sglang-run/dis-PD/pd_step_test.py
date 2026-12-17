@@ -5,6 +5,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pd_config as c
 import pd_mixed
@@ -25,8 +26,59 @@ def layout(a):
     return [[job for i,job in enumerate(wave) if i % 4 < 2] for wave in waves], spec
 
 
+def bind(a):
+    """Register all four real PD lanes before checking the native WRITE budget."""
+    target = c.ROOT / a.batch / "238" / "bind.json"
+    checks.backend_identity(a.batch)
+    w.require(c.get(c.ROUTER+"/health") == dict(batch=a.batch, api=c.API,
+              config=c.CONFIG_ID, scripts=c.SCRIPT_ID), "foreign router")
+    w.require(checks.master("before-bind")["metrics"]["master_allocated_bytes"] < c.GIB,
+              "expected a fresh pool")
+    for role,url in c.API.items():
+        w.require(not any(any(v) for v in checks.queues(role).values()), "busy backend")
+        for state in c.get(url+"/server_info")["internal_states"]:
+            sig = state["pd_signal"]
+            w.require(state["pd_write_wqe_limit"] == 16
+                      and state["enable_pd_remote_signal"] == c.FULL
+                      and not sig["self_errors"], "wrong PD gate")
+            if role == "prefill":
+                w.require(sig["sessions"] == sig["posted"] == sig["limit"] == 0,
+                          "target already registered")
+    rows = [dict(request_id=a.batch+"-bind-"+secrets.token_hex(6), expected_prefix=0)
+            for _ in range(4)]
+    with target.open("x",encoding="utf8") as f:
+        try:
+            pilot.wave(a, [("fill",i,[120+i,133,147,162]) for i in range(4)], rows, False)
+        finally:
+            json.dump(rows,f,indent=2)
+    w.require(all(r["status"] == "passed" for r in rows), "PD handshake failed")
+    for role,url in c.API.items():
+        checks.inspect_role(c.get(url+"/server_info"),role,a.batch,a)
+    print("bound",c.ARM,target)
+
+
+def pair(left, right):
+    w.require(left["arm"] == "bounded" and right["arm"] == "full"
+              and left["status"] == "diagnostic_only" and left["stage"] == "complete"
+              and left["batch"] != right["batch"] and not left.get("signal_check_error")
+              and left["pair_fingerprint"] == right["pair_fingerprint"]
+              and left["settings"] == right["settings"]
+              and left["width_ms"] == right["width_ms"] == 0
+              and left["delay_ms"] == right["delay_ms"]
+              and left["workload"] == right["workload"], "mismatched step probe pair")
+    for role in c.API:
+        x,y = left[role]["capacities"],right[role]["capacities"]
+        w.require(len(x)==len(y)==4 and all(abs(i-j)<=64 for i,j in zip(x,y)), "KV capacity mismatch")
+    w.require(left["wave"]["passed"] == 8 and left["signal_evidence"]["posted"]>0
+              and left["signal_evidence"]["local_blocks"]==left["signal_evidence"]["remote_blocks"]==0,
+              "invalid limit-only evidence")
+    right["paired_bounded_sha256"] = w.digest(left)
+
+
 def execute(a, waves, d):
     checks.admit(a, d)
+    if a.paired_bounded:
+        pair(json.loads(a.paired_bounded.read_text(encoding="utf8")),d)
     jobs, measure = waves
     rows = d["requests"] = [dict(q, request_id=a.batch+"-"+secrets.token_hex(12),
         status="not_sent", expected_prefix=0 if q["phase"]=="fill" else d["workload"]["P"])
@@ -94,15 +146,23 @@ def execute(a, waves, d):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--delay-ms", type=int, default=5100)
-    parser.add_argument("--width-ms", type=int, default=2000)
-    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--width-ms", type=int, default=2000 if c.FULL else 0)
+    parser.add_argument("--paired-bounded", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--run", action="store_true")
+    modes.add_argument("--bind", action="store_true")
     opts = parser.parse_args()
-    w.require(c.PROBE and 0 <= opts.width_ms <= 3000 and 0 < opts.delay_ms <= 9000,
-              "requires PD_MAIN=1 PD_ARM=full PD_STEP_PROBE=1 and bounded timing")
-    a = pilot.options(["--check"] if opts.run else [])
+    w.require(c.PROBE and 0 <= opts.width_ms <= 3000 and 0 < opts.delay_ms <= 9000
+              and (c.FULL or opts.width_ms==0), "requires step probe; bounded cannot pause")
+    w.require(not opts.paired_bounded or (c.FULL and opts.run and opts.width_ms==0),
+              "paired step probes require full --run --width-ms 0")
+    a = pilot.options(["--check"] if opts.run or opts.bind else [])
+    if opts.bind:
+        return bind(a)
+    a.paired_bounded = opts.paired_bounded
     a.delay_ms, a.width_ms = opts.delay_ms, opts.width_ms
     waves, spec = layout(a)
-    d = dict(schema=spec["schema"], workload=spec, workload_sha256=w.digest(spec),
+    d = dict(schema=spec["schema"], arm=c.ARM, workload=spec, workload_sha256=w.digest(spec),
              batch=a.batch, settings=c.SETTINGS, barriers=[], storage_master={"snapshots":[]},
              stage="admission", status="failed", delay_ms=a.delay_ms, width_ms=a.width_ms)
     if not opts.run:

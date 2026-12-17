@@ -85,7 +85,7 @@ def inspect_role(raw, role, batch, a):
         if isinstance(storage, str):
             storage = json.loads(storage)
         require(all(storage.get(k) == v for k, v in c.storage_config().items()), "unexpected L3 config")
-        if c.MAIN and not c.FULL:
+        if c.MAIN and not c.BOUNDED:
             require(not storage.get("l3_read_wqe_limit") and not storage.get("rdma_qos_targets"),
                     "native Default must not install the experimental READ budget")
         require(raw["cuda_graph_config"]["prefill"]["backend"] == "disabled", "P must be eager")
@@ -108,6 +108,11 @@ def inspect_role(raw, role, batch, a):
                     and st.get("pd_write_wqe_limit") == c.WRITE_LIMIT,
                     "mismatched PD signal settings")
             require(st["pd_signal"]["self_errors"] == 0, "PD registration failure")
+            if c.PROBE and not c.FULL:
+                quiet = ("signaled", "observations", "local_blocks", "remote_blocks") if is_p else (
+                    "sent", "skipped", "marker", "targets")
+                require(not any(st["pd_signal"].get(k, 0) for k in quiet),
+                        "Default-WQE16 must have no dynamic PD signals or blocks")
             if is_p:
                 pd = st["pd_signal"]
                 require(pd["limit"] == c.WRITE_LIMIT and pd["peak"] <= c.WRITE_LIMIT
