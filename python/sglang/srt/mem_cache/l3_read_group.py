@@ -40,7 +40,9 @@ class ReadGroup:
         address = ctypes.addressof(ctypes.c_uint32.from_buffer(self.mapping))
         # The signal registry retains the mapping for the CUDA worker lifetime.
         base = register(address, mmap.PAGESIZE)
-        self.device_address = base + (tp_rank % self.ranks) * _STRIDE
+        offset = (tp_rank % self.ranks) * _STRIDE
+        self.host_address = address + offset
+        self.device_address = base + offset
 
     def attach(self, engine, targets):
         configure = getattr(engine, "configure_l3_read_group", None)

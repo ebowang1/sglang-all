@@ -334,6 +334,15 @@ def read_budget(raw):
     return {"l3_read_wqe_limit": limit}
 
 
+def prefill_controls(raw):
+    """Include the effective per-DP cap and window policy in paired reports."""
+    limit = raw.get("prefill_max_requests")
+    require(limit is None or positive_int(limit), "invalid prefill_max_requests")
+    mode = (raw.get("extra_metric_labels") or {}).get("qos_ep_window")
+    require(mode in (None, "outer", "data", "early_read"), "invalid qos_ep_window")
+    return {"prefill_max_requests": limit, "qos_ep_window": mode}
+
+
 def identity_of(raw):
     """Extract the arm-relevant settings that are stable across head and DP."""
     cfg = {k: canonical(raw[k]) for k in (*FIXED, "model_path", *PAIR_KEYS)
@@ -343,6 +352,7 @@ def identity_of(raw):
     for key in ("enable_prefill_ep_qos", "hicache_nic_h2d", "enable_hicache_l3_rdma_qos"):
         cfg[key] = canonical(raw.get(key))
     cfg.update(read_budget(raw))
+    cfg.update(prefill_controls(raw))
     graph = cfg.get("cuda_graph_config") or {}
     cfg["cuda_graph_config"] = {
         phase: {"backend": (graph.get(phase) or {}).get("backend")}
@@ -413,6 +423,7 @@ def settings(raw, a):
     build = raw["extra_metric_labels"]["qos_build"]
     require(isinstance(build, str) and re.fullmatch(r"[0-9a-f]{64}", build), "missing/invalid qos_build SHA256")
     cfg["qos_build"] = build
+    cfg.update(prefill_controls(raw))
     if a.cache_source == "storage":
         cfg.update(read_budget(raw))
     return cfg

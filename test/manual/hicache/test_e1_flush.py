@@ -207,6 +207,22 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(d, plan("flush", "both", 27))
         self.assertNotEqual(d, plan("eviction", "default", 1))
 
+    def test_per_dp_batch_cap_and_window_are_paired(self):
+        a = NS(arm="default", model=pilot.BASE_MODEL, cache_source="storage")
+        raw = server(0, self.diag)
+        raw["extra_metric_labels"]["qos_ep_window"] = "early_read"
+        raw["prefill_max_requests"] = 1
+        cfg = pilot.settings(raw, a)
+        self.assertEqual(cfg["prefill_max_requests"], 1)
+        self.assertEqual(cfg["qos_ep_window"], "early_read")
+        with self.assertRaisesRegex(Exception, "prefill_max_requests"):
+            pilot.inspect_server(raw, a)
+        raw["prefill_max_requests"] = None
+        self.assertNotEqual(cfg, pilot.settings(raw, a))
+        raw["prefill_max_requests"] = 1
+        raw["extra_metric_labels"]["qos_ep_window"] = "data"
+        self.assertNotEqual(cfg, pilot.settings(raw, a))
+
     def test_read_budget_mismatch_between_dps(self):
         raw = server(0, self.diag)
         raw["hicache_storage_backend_extra_config"]["l3_read_wqe_limit"] = 16

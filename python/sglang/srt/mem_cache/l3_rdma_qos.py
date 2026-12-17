@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 from threading import RLock
 
 logger = logging.getLogger(__name__)
@@ -71,7 +72,6 @@ def _normalize_rules(rules):
 def register_limit_only(shared_engine, targets, limit):
     """Use the same Mooncake READ gate with no GPU publisher or watcher."""
     import mmap
-    import os
     import tempfile
 
     ranks = int(os.environ.get("SGLANG_L3_QOS_LOCAL_RANKS", "1"))
@@ -112,6 +112,8 @@ def register_engine(
 
     signal = registered_signal(shared_engine.gpu_id)
     group = getattr(signal, "read_group", None)
+    if os.getenv("QOS_EP_WINDOW") == "early_read" and group is None:
+        raise RuntimeError("early_read requires a shared L3 READ group")
     if group is not None:
         if direction != "read" or not local_dev.startswith(("cpu:", "numa:")):
             raise ValueError("L3 group requires CPU READ rules")
@@ -149,8 +151,16 @@ def _replace_rule_groups(shared_engine, groups):
             return
         # The shared gate is checked synchronously at post. Keep the local
         # watcher for legacy rules and reduce its resume polling interval.
-        poll = (10,) if getattr(signal, "read_group", None) is not None else ()
-        rc = engine.register_pause_rules(signal.host_address, merged, *poll)
+        group = getattr(signal, "read_group", None)
+        poll = (10,) if group is not None else ()
+        address = signal.host_address
+        if group is not None and os.getenv("QOS_EP_WINDOW") == "early_read":
+            if set(groups) != {"l3"}:
+                raise ValueError("early_read only supports colocated L3 READ rules")
+            # Watch this rank's CPU alias, not the local SM word or CUDA alias.
+            # Every sender additionally checks the entire group before posting.
+            address = group.host_address
+        rc = engine.register_pause_rules(address, merged, *poll)
         if rc != 0:
             raise RuntimeError(f"Failed to register Mooncake RDMA watcher: rc={rc}")
         previous = _engines.get(gpu_id)

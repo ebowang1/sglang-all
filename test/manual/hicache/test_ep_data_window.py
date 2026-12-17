@@ -35,7 +35,7 @@ class DataWindow(unittest.TestCase):
                 trace.append("op")
                 return x, event
 
-            with patch.object(policy, "_DATA_WINDOW", True), patch.dict(
+            with patch.multiple(policy, _DATA_WINDOW=True, _EARLY_READ=False), patch.dict(
                 sys.modules, deep_ep_cpp=native
             ):
                 policy.prearm_read_window(signal)
@@ -45,11 +45,75 @@ class DataWindow(unittest.TestCase):
             signal.arm_reads.assert_not_called()
             signal.write.assert_not_called()
 
+    def test_read_slot_precedes_layout_and_releases_after_join(self):
+        for op in ("dispatch", "combine"):
+            trace = []
+            sig = Mock()
+            sig.data_window_args.return_value = (111, 0, 1)
+            sig.arm_reads.side_effect = lambda: trace.append("pause")
+            sig.release_reads.side_effect = lambda: trace.append("release")
+            prev = SimpleNamespace(current_stream_wait=lambda: trace.append("producer"))
+            native = SimpleNamespace(set_data_window=lambda *a: trace.append(a))
+
+            def capture():
+                trace.append("capture")
+                return "new-event"
+
+            def core(event):
+                self.assertEqual(event, "new-event")
+                trace.append(op)
+                return (SimpleNamespace(current_stream_wait=lambda: trace.append("join")),)
+
+            with patch.multiple(policy, _DATA_WINDOW=True, _EARLY_READ=True), patch.dict(
+                sys.modules, deep_ep_cpp=native
+            ):
+                policy.prearm_read_window(sig)
+                policy.run_with_completion(sig, prev, capture, core)
+            sig.data_window_args.assert_called_once_with(local_only=True)
+            sig.write.assert_not_called()
+            self.assertEqual(trace, [
+                (111, 0, 1), "producer", "pause", "capture", op, "join",
+                "release", (0, 0, 0),
+            ])
+
+    def test_early_read_failure_releases_and_unbinds(self):
+        for failure in ("capture", "submit", "join"):
+            sig = Mock()
+            sig.data_window_args.return_value = (111, 0, 1)
+            event = Mock()
+            core = Mock(return_value=(event,))
+            capture = Mock()
+            fail = dict(capture=capture, submit=core, join=event.current_stream_wait)
+            fail[failure].side_effect = RuntimeError(failure)
+            bind = Mock()
+            with patch.multiple(policy, _DATA_WINDOW=True, _EARLY_READ=True), patch.dict(
+                sys.modules, deep_ep_cpp=SimpleNamespace(set_data_window=bind)
+            ):
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    policy.run_with_completion(sig, None, capture, core)
+            sig.arm_reads.assert_called_once()
+            sig.release_reads.assert_called_once()
+            bind.assert_called_with(0, 0, 0)
+
+    def test_sm_only_never_publishes_read_pause(self):
+        sig = Mock(read_group=None)
+        sig.data_window_args.return_value = (111, 0, 1)
+        event, prev, capture = Mock(), Mock(), Mock()
+        core = Mock(return_value=(event,))
+        with patch.multiple(policy, _DATA_WINDOW=True, _EARLY_READ=True), patch.dict(
+            sys.modules, deep_ep_cpp=SimpleNamespace(set_data_window=Mock())
+        ):
+            policy.run_with_completion(sig, prev, capture, core)
+        core.assert_called_once_with(prev)
+        sig.arm_reads.assert_not_called()
+        sig.release_reads.assert_not_called()
+        capture.assert_not_called()
+
     def test_unwind(self):
         signal = Mock()
         signal.data_window_args.return_value = (100, 200, 1)
         bind = Mock()
-        with patch.object(policy, "_DATA_WINDOW", True), patch.dict(
+        with patch.multiple(policy, _DATA_WINDOW=True, _EARLY_READ=False), patch.dict(
             sys.modules, deep_ep_cpp=SimpleNamespace(set_data_window=bind)
         ):
             with self.assertRaisesRegex(RuntimeError, "submit"):

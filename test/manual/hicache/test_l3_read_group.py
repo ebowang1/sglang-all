@@ -109,6 +109,7 @@ class TestReadGroup(unittest.TestCase):
             for r in (rank0, rank7):
                 self.addCleanup(r.file.close)
                 self.addCleanup(r.mapping.close)
+            self.assertEqual(rank7.host_address, rank7.device_address)
             ctypes.c_uint32.from_address(rank7.device_address).value = 1
             self.assertEqual(rank0.mapping[7 * 64], 1)
             self.assertEqual(rank0.mapping[0], 0)
@@ -120,6 +121,20 @@ class TestReadGroup(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rank7.attach(object(), ["a"])
 
+    def test_host_alias_and_gpu_alias_are_distinct(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        file = Path(folder.name) / "page"
+        file.write_bytes(bytes(mmap.PAGESIZE))
+        with patch.dict(os.environ, {groups._PATH: str(file),
+                                     "SGLANG_L3_QOS_LOCAL_RANKS": "8"}):
+            r = groups.ReadGroup(11, lambda addr, size: addr + 4096)
+        self.addCleanup(r.file.close)
+        self.addCleanup(r.mapping.close)
+        base = ctypes.addressof(ctypes.c_uint32.from_buffer(r.mapping))
+        self.assertEqual(r.host_address, base + 3 * 64)
+        self.assertEqual(r.device_address, r.host_address + 4096)
+
     def test_bad_config(self):
         with patch.dict(os.environ, {"SGLANG_L3_QOS_LOCAL_RANKS": "8"}):
             for value in ("0", "-1", "65536", "oops"):
@@ -129,6 +144,14 @@ class TestReadGroup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 with groups.launch_group(NS(tp_size=8, nnodes=2, pp_size=1)):
                     self.fail("incomplete membership")
+
+    def test_native_local_binding_does_not_touch_read_slot(self):
+        fn = methods(ROOT / "jit_kernel/hicache_qos.py", ["data_window_args"])
+        sig = NS(_read_armed=False, _read_epoch=0, _address=101,
+                 read_group=NS(device_address=202))
+        self.assertEqual(fn.data_window_args(sig, local_only=True), (101, 0, 1))
+        self.assertEqual(sig._read_epoch, 0)
+        self.assertEqual(fn.data_window_args(sig), (101, 202, 1))
 
     def test_early_arm_duplicate_marker_and_error_cleanup(self):
         writes = []

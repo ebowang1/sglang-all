@@ -9,9 +9,10 @@ NODE_RANK="${1:?usage: bash start_server.sh 0|1 [default|static|uniq|hnd|rdma|bo
 [[ $# -le 2 && "$NODE_RANK" =~ ^[01]$ ]] || fail 'expected node-rank 0 or 1 and optional experiment arm'
 arm="${2:-}"
 case "$arm" in ''|default|static|uniq|hnd|rdma|both) ;; *) fail 'arm must be default, static, uniq, hnd, rdma or both';; esac
-case "${QOS_EP_WINDOW:-outer}" in
-    outer|data) ;;
-    *) fail 'QOS_EP_WINDOW must be outer or data' ;;
+export QOS_EP_WINDOW="${QOS_EP_WINDOW:-outer}"
+case "$QOS_EP_WINDOW" in
+    outer|data|early_read) ;;
+    *) fail 'QOS_EP_WINDOW must be outer, data or early_read' ;;
 esac
 cache_source="${CACHE_SOURCE:-host}"
 case "$cache_source" in host|storage) ;; *) fail 'CACHE_SOURCE must be host or storage';; esac
@@ -43,6 +44,10 @@ server_args=(
     --enable-metrics --enable-cache-report --enable-request-time-stats-logging
     --max-running-requests 128 --host 0.0.0.0 --port "$PORT"
 )
+if [[ -n "${PREFILL_MAX_REQUESTS:-}" ]]; then
+    [[ "$PREFILL_MAX_REQUESTS" =~ ^[1-9][0-9]*$ ]] || fail 'PREFILL_MAX_REQUESTS must be positive'
+    server_args+=(--prefill-max-requests "$PREFILL_MAX_REQUESTS")
+fi
 if [[ -n "$arm" ]]; then
     server_args+=(--deepep-mode auto --cuda-graph-backend-prefill disabled
                   --hicache-mem-layout layer_first --hicache-write-policy write_through)
@@ -74,6 +79,9 @@ if [[ "$cache_source" == storage ]]; then
     esac
     if [[ "$arm" == rdma || "$arm" == both ]]; then
         : "${RDMA_QOS_TARGETS:?set comma-separated TransferEngine agents}"
+        if [[ "$QOS_EP_WINDOW" == early_read ]]; then
+            [[ "$MOONCAKE_PROTOCOL" == rdma && "$RDMA_QOS_DIRECTION" == read ]] || fail 'early_read requires RDMA READ'
+        fi
     fi
     # Control the READ budget independently of the pause flags. Each new
     # Store launch has new handshake ports, including on the baseline.
@@ -150,7 +158,7 @@ if [[ -n "$arm" ]]; then
     [[ -z "${apps//[[:space:]]/}" ]] || fail 'GPU compute clients present; no processes were stopped'
     [[ -r "$MODEL/config.json" ]] || fail "missing $MODEL/config.json"
     export PYTHONPATH="$repo/python${PYTHONPATH:+:$PYTHONPATH}"
-    if [[ "${QOS_EP_WINDOW:-outer}" == data ]]; then
+    if [[ "$QOS_EP_WINDOW" == data || "$QOS_EP_WINDOW" == early_read ]]; then
         python -c 'import torch,deep_ep_cpp as d; print("[start] data window extension",d.__file__); getattr(d,"set_data_window")(0,0,0)'
     fi
     build=$(python - "$repo/python/sglang" <<'PY'
@@ -175,7 +183,7 @@ for p in sorted(root.rglob('*')):
 print(h.hexdigest())
 PY
     )
-    server_args+=(--extra-metric-labels "{\"qos_build\":\"$build\"}")
+    server_args+=(--extra-metric-labels "{\"qos_build\":\"$build\",\"qos_ep_window\":\"$QOS_EP_WINDOW\"}")
     printf '[start] arm=%s rank=%s source=%s source_fingerprint=%s\n' "$arm" "$NODE_RANK" "$repo" "$build"
     # One stable file per arm and node. Keep the previous run so a failed
     # attempt stays readable after an immediate relaunch.

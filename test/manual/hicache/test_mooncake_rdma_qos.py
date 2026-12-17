@@ -364,6 +364,23 @@ class TestL3RdmaWatcherLifecycle(unittest.TestCase):
     def _shared_engine(self, engine):
         return SimpleNamespace(gpu_id=0, engine=engine)
 
+    def test_early_watcher_reads_own_host_slot(self):
+        import os
+
+        engine = self.FakeEngine()
+        group = SimpleNamespace(host_address=456, device_address=789)
+        self.prefill_qos.registered_signal = lambda _: SimpleNamespace(
+            host_address=123, read_group=group
+        )
+        shared = self._shared_engine(engine)
+        rules = [("cpu:0", "store:1", "cpu:0", "read")]
+        with patch.dict(os.environ, {"QOS_EP_WINDOW": "early_read"}):
+            self.l3.register_engine_rules_for_owner(shared, "l3", rules)
+            self.assertEqual(engine.register_calls, [(456, rules, 10)])
+            with self.assertRaisesRegex(ValueError, "colocated"):
+                self.l3.register_engine_rules_for_owner(shared, "pd", rules)
+        self.assertEqual(len(engine.register_calls), 1)
+
     def test_limit_only_has_zero_slots_and_no_watcher(self):
         import mmap
         import os

@@ -485,7 +485,8 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
     ):
-        # Pre-arm only L3 reads. Local copy pause still starts in dispatch_b.
+        # Legacy outer mode pre-arms here. In early_read mode phase B
+        # pauses READ after setup, before the layout and notify operations.
         signal = active_signal() if self.async_finish else None
         prearm_read_window(signal)
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
