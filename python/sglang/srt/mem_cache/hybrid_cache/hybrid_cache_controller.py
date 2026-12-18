@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import os
 import threading
 import time
 from queue import Queue
@@ -129,6 +130,11 @@ class PrefetchOperation(StorageOperation):
         self._lock = threading.Lock()
         self._terminated_flag = False
         self.start_time = time.monotonic()
+        self.pd_get_samples = [] if os.getenv("SGLANG_PD_MAIN") == "1" else None
+        self.require_indexer = any(
+            t.name == PoolName.INDEXER and t.indices_from_pool == PoolName.KV
+            for t in pool_transfers or ()
+        )
         super().__init__(
             host_indices,
             token_ids,
@@ -147,6 +153,10 @@ class PrefetchOperation(StorageOperation):
 
     def mark_terminate(self):
         with self._lock:
+            # Do not publish/recycle KV rows still being filled by the DSA
+            # sidecar. The IO worker releases the uncommitted suffix on exit.
+            if self.require_indexer and not self.pool_transfers_done:
+                self.completed_tokens = 0
             self._terminated_flag = True
 
     def is_terminated(self) -> bool:
@@ -198,7 +208,10 @@ class HybridCacheController(BaseHiCacheController):
         # not just the full attention layers reported by full_kv_pool.
         if transfer_layer_num is not None and transfer_layer_num != self.layer_num:
             self.layer_num = transfer_layer_num
+            signal = self.layer_done_counter.pd_signal
             self.layer_done_counter = LayerDoneCounter(self.layer_num)
+            self.layer_done_counter.pd_signal = signal
+            self.mem_pool_device.register_layer_transfer_counter(self.layer_done_counter)
 
         if startup_storage_backend is not None:
             self.attach_storage_backend(
@@ -480,38 +493,10 @@ class HybridCacheController(BaseHiCacheController):
             self.move_hybrid_indices(op)
         )
         self.load_queue.clear()
-        producer_event = self.layer_done_counter.events[producer_id]
-        producer_event.start_event.record()
-        with device_module.stream(self.load_stream):
-            producer_event.start_event.wait(self.load_stream)
-            for i in range(self.layer_num):
-                self.mem_pool_host.load_to_device_per_layer(
-                    self.mem_pool_device,
-                    host_indices,
-                    device_indices,
-                    i,
-                    self.io_backend,
-                    pool_transfers=resolved_pool_transfers,
-                )
-                if (
-                    self.has_draft
-                    and host_indices.numel() > 0
-                    and i < self.mem_pool_host_draft.layer_num
-                ):
-                    self.mem_pool_host_draft.load_to_device_per_layer(
-                        self.mem_pool_device_draft,
-                        host_indices,
-                        device_indices,
-                        i,
-                        self.io_backend,
-                    )
-                producer_event.complete(i)
-            self._record_transfer_indices_on_stream(
-                self.load_stream,
-                host_indices,
-                device_indices,
-                resolved_pool_transfers,
-            )
+        producer_event = self._launch_load_layers(
+            producer_id, host_indices, device_indices,
+            pool_transfers=resolved_pool_transfers,
+        )
         self.ack_load_queue.append(
             HiCacheAck(
                 producer_event.start_event,
@@ -636,7 +621,10 @@ class HybridCacheController(BaseHiCacheController):
 
     def _page_transfer(self, operation):
         # KV pools first — determines actual completed page count
-        super()._page_transfer(operation)
+        if super()._page_transfer(operation):
+            return True
+        if operation.is_terminated():
+            return False
 
         # Extra pools only after KV fully completes. If KV terminated early
         # (IO failure, timeout, TP mismatch), skip extra IO entirely to avoid
@@ -647,9 +635,21 @@ class HybridCacheController(BaseHiCacheController):
                 operation.pool_transfers, operation.hash_value, kv_completed_pages
             )
             self._resolve_sidecar_derived_pool_transfers(operation)
+            start = time.monotonic()
             results = self.storage_backend.batch_get_v2(operation.pool_transfers)
+            if operation.pd_get_samples is not None:
+                operation.pd_indexer_start = start
+                operation.pd_indexer_end = time.monotonic()
+            if operation.require_indexer:
+                pages = results.get(PoolName.INDEXER, ())
+                if len(pages) != kv_completed_pages or not all(pages):
+                    operation.mark_terminate()
+                    return False
             operation.pool_storage_result.update_extra_pool_hit_pages(results)
-        operation.pool_transfers_done = True
+        with operation._lock:
+            if not operation._terminated_flag:
+                operation.pool_transfers_done = True
+        return False
 
     def _page_backup(self, operation):
         # Backup extra pools

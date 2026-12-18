@@ -119,7 +119,7 @@ def inspect_role(raw, role, batch, a):
                 quiet = ("signaled", "observations", "local_blocks", "remote_blocks") if is_p else (
                     "sent", "skipped", "marker", "targets")
                 require(not any(st["pd_signal"].get(k, 0) for k in quiet),
-                        "Default-WQE16 must have no dynamic PD signals or blocks")
+                        f"Default-WQE{c.WRITE_LIMIT} must have no dynamic PD signals or blocks")
             if is_p:
                 pd = st["pd_signal"]
                 if c.PREFIX != "off":
@@ -127,7 +127,9 @@ def inspect_role(raw, role, batch, a):
                             and pd.get("prefix_pages") == c.PREFIX_PAGES
                             and pd.get("max_block_us") == c.MAX_BLOCK_US
                             and pd.get("cache_policy") == (c.CACHE_POLICY if c.FULL else "off")
-                            and "pd_quanta" in pd, "incorrect PD scheduling policy")
+                            and "pd_quanta" in pd and "stall_rescues" in pd
+                            and "inherited_checks" in pd and "pause_local_fallbacks" in pd,
+                            "incorrect PD scheduling policy")
                 require(pd["limit"] == c.WRITE_LIMIT and pd["peak"] <= c.WRITE_LIMIT
                         and not pd["timeouts"], "invalid PD WRITE gate")
                 group, = st["pd_read_group"]

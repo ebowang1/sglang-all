@@ -55,7 +55,7 @@ from sglang.srt.managers.schedule_batch import (
     Req,
     ScheduleBatch,
 )
-from sglang.srt.disaggregation import pd_prefix
+from sglang.srt.disaggregation import pd_prefix, pd_prefill_trace
 from sglang.srt.mem_cache.common import (
     kv_to_page_indices,
     kv_to_page_num,
@@ -417,12 +417,20 @@ class SchedulerDisaggregationPrefillMixin:
         # Otherwise, it hangs under high concurrency
         self.running_batch.batch_is_full = False
 
+        trace = pd_prefill_trace.current
+        if trace is not None:
+            trace.select_ns = time.perf_counter_ns()
+            trace.pending_read = trace.promoted_read = None
         self.process_prefill_chunk()
 
         batch = self.get_new_batch_prefill()
+        if trace is not None:
+            trace.sync_ns = time.perf_counter_ns()
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
 
         if batch:
+            if trace is not None:
+                trace.selected(batch, self.ps)
             set_schedule_time_batch(batch)
             pd_prefix.prepare(self, batch)
 
@@ -451,8 +459,11 @@ class SchedulerDisaggregationPrefillMixin:
             if batch:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
-                result = self.run_batch(batch)
-                self.process_batch_result(batch, result)
+                trace = pd_prefill_trace.current
+                if trace is None:
+                    self.process_batch_result(batch, self.run_batch(batch))
+                else:
+                    trace.result(self, batch, trace.run(self, batch))
             else:
                 self.on_idle()
 
@@ -488,7 +499,8 @@ class SchedulerDisaggregationPrefillMixin:
             if batch:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
-                batch_result = self.run_batch(batch)
+                trace = pd_prefill_trace.current
+                batch_result = self.run_batch(batch) if trace is None else trace.run(self, batch)
                 self.result_queue.append((batch.copy(), batch_result))
             else:
                 batch_result = None
@@ -496,7 +508,11 @@ class SchedulerDisaggregationPrefillMixin:
             # Process the last batch
             if self.last_batch:
                 tmp_batch, tmp_result = self.result_queue.popleft()
-                self.process_batch_result(tmp_batch, tmp_result)
+                trace = pd_prefill_trace.current
+                if trace is None:
+                    self.process_batch_result(tmp_batch, tmp_result)
+                else:
+                    trace.result(self, tmp_batch, tmp_result)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
@@ -535,6 +551,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         if copy_done is not None:
             copy_done.synchronize()
+        if pd_prefill_trace.current is not None:
+            pd_prefill_trace.current.rows[batch.pd_trace_id]["copy_done_ns"] = time.perf_counter_ns()
         if result.routed_experts_output is not None:
             result.routed_experts_output.finalize()
             result.routed_experts_output = None

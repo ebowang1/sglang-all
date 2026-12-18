@@ -70,6 +70,7 @@ FULL = ARM == "full"
 MAIN = os.getenv("PD_MAIN", "0") == "1"
 TRACE = os.getenv("PD_MAIN_TRACE", "0") == "1"
 PROBE = os.getenv("PD_STEP_PROBE", "0") == "1"
+P_TRACE = PROBE and os.getenv("PD_PREFILL_TRACE", "1") == "1"
 require(not PROBE or (MAIN and ARM in ("bounded", "full") and not TRACE),
         "step probe requires main bounded/full without nsys")
 require(not TRACE or MAIN, "PD_MAIN_TRACE requires PD_MAIN=1")
@@ -77,7 +78,7 @@ require(not MAIN or PROBE or ARM in ("default", "full"), "PD_MAIN compares nativ
 BOUNDED = ARM != "default"
 PREFIX = os.getenv("PD_PREFIX_MODE", "off")
 PREFIX_PAGES = int(os.getenv("PD_PREFIX_PAGES", "64"))
-MAX_BLOCK_US = int(os.getenv("PD_MAX_BLOCK_US", "2000"))
+MAX_BLOCK_US = int(os.getenv("PD_MAX_BLOCK_US", "50000"))
 CACHE_POLICY = os.getenv("PD_CACHE_POLICY", "off")
 require(PREFIX in ("off", "early", "selective") and 1 <= PREFIX_PAGES <= 4096
         and 1 <= MAX_BLOCK_US <= 1000000 and (PREFIX == "off" or BOUNDED),
@@ -122,13 +123,14 @@ SETTINGS.update(read_limit=READ_LIMIT, write_limit=WRITE_LIMIT, signal_gid=GID,
                 python_roots=LIB_ROOTS, library_dirs=LIB_DIRS, master_bin=MASTER_BIN)
 if MAIN:
     require(ARCH == "GlmMoeDsaForCausalLM", "PD_MAIN requires GLM-5")
-    require(not BOUNDED or READ_LIMIT == WRITE_LIMIT == 16, "PD_MAIN bounded/full requires 16/16 WQEs")
+    require(not BOUNDED or (READ_LIMIT == WRITE_LIMIT and READ_LIMIT in ((16, 24) if PROBE else (16,))), "PD_MAIN needs matching READ/WRITE limits (16 or 24 for probes, otherwise 16)")
     SETTINGS.update(experiment="glm64k-burst/v1", trace=TRACE, stream_interval=1)
 if PROBE:
-    SETTINGS.update(step_probe=True)
+    SETTINGS.update(step_probe=True, prefill_trace=P_TRACE)
 if PREFIX != "off":
     SETTINGS.update(prefix_mode=PREFIX, prefix_pages=PREFIX_PAGES,
-                    max_block_us=MAX_BLOCK_US, cache_policy=CACHE_POLICY)
+                    max_block_us=MAX_BLOCK_US, cache_policy=CACHE_POLICY,
+                    pd_gate="no-progress-v2")
 if AFFINITY:
     SETTINGS.update(gpu_hcas=GPU_HCAS, store_hcas=STORE_IB, match_peer_hca=True)
 CONFIG_ID = digest([SETTINGS, ARM])

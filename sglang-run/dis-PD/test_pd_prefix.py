@@ -43,6 +43,9 @@ def method(file, cls, name, **scope):
 class Flow:
     urgent = False
 
+    def set_urgent_waiter(self, value):
+        self.inherited = value
+
     def promote(self):
         self.urgent = True
 

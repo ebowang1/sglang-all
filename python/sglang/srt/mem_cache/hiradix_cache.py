@@ -1405,6 +1405,8 @@ class HiRadixCache(RadixCache):
 
         if not self.can_terminate_prefetch(operation):
             return False
+        if getattr(operation, "pd_get_samples", None):
+            operation.pd_ready_seen = time.monotonic()
 
         completed_tokens, hash_value = self.cache_controller.terminate_prefetch(
             operation
@@ -1518,17 +1520,36 @@ class HiRadixCache(RadixCache):
         row = getattr(operation, "prefetch_diag", None)
         if row is not None:
             if os.getenv("SGLANG_PD_MAIN") == "1":
-                row["prefetch_elapsed_ms"] = (time.monotonic() - operation.start_time) * 1000
+                confirmed = time.monotonic()
+                row["prefetch_elapsed_ms"] = (confirmed - operation.start_time) * 1000
                 calls = getattr(operation, "pd_get_samples", None)
                 if calls:
-                    row["get_calls_ms"] = sum(calls)
-                    row["get_count"] = len(calls)
+                    first, last = calls[0][0], calls[-1][1]
+                    done = getattr(operation, "pd_indexer_end", last)
+                    row.update(
+                        get_start_s=first, kv_get_end_s=last, get_end_s=done,
+                        prefetch_confirm_s=confirmed,
+                        get_queue_ms=(first - operation.start_time) * 1000,
+                        get_calls_ms=sum(end - start for start, end in calls) * 1000,
+                        get_count=len(calls), get_intervals_s=list(calls),
+                        get_span_ms=(last - first) * 1000,
+                        indexer_get_ms=(done - getattr(operation, "pd_indexer_start", done)) * 1000,
+                        get_to_confirm_ms=(confirmed - done) * 1000,
+                    )
+                    if hasattr(operation, "pd_ready_seen"):
+                        row["get_to_seen_ms"] = (operation.pd_ready_seen - done) * 1000
+                        row["seen_to_confirm_ms"] = (confirmed - operation.pd_ready_seen) * 1000
             row.update(
                 state=state,
                 storage_hit_length=getattr(operation, "storage_hit_length", None),
                 completed_prefetch_tokens=completed,
                 prefetch_skip_reason=reason,
             )
+            if os.getenv("SGLANG_PD_PREFILL_TRACE") == "1":
+                from sglang.srt.disaggregation import pd_prefill_trace
+
+                if pd_prefill_trace.current is not None:
+                    pd_prefill_trace.current.new_reads.append(dict(row))
 
     def prefetch_from_storage(
         self,

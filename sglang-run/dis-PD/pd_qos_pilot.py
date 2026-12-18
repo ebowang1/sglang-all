@@ -168,6 +168,11 @@ def wave(a, jobs, rows, measure):
 def diagnostics(a, report):
     raw = c.get(c.API["prefill"]+"/server_info")
     checks.inspect_role(raw, "prefill", a.batch, a)
+    if c.P_TRACE:
+        report["prefill_batches"] = {
+            str(st["hicache_l2"]["dp_rank"]): st["pd_prefill_batches"]
+            for st in raw["internal_states"]
+        }
     report["prefetch_diagnostics"] = {
         str(st["hicache_l2"]["dp_rank"]): st["hicache_l2"]["prefetch_diagnostics"]
         for st in raw["internal_states"]
@@ -251,8 +256,15 @@ def verify_signals(report):
     require(evidence["posted"] > 0, "missing measured PD WRITE")
     if c.PREFIX != "off":
         for key in ("prefix_requests", "prefix_tokens", "prefix_late", "promotions",
-                    "pd_quanta", "urgent_checks", "quantum_escapes"):
+                    "pd_quanta", "urgent_checks", "inherited_checks", "stall_rescues",
+                    "pause_local_fallbacks"):
             evidence[key] = delta("prefill", key)
+        def read_count(barrier):
+            return sum(groups[0]["urgent_admissions"] for groups in barrier["read_groups"])
+
+        evidence["l3_urgent_admissions"] = (
+            read_count(report["barriers"][-1]) - read_count(report["barriers"][-2])
+        )
         if c.PREFIX == "selective":
             require(evidence["pd_quanta"] > 0, "no request-level PD admission")
     if c.FULL:

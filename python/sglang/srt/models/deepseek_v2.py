@@ -25,7 +25,7 @@ from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
-from sglang.srt.disaggregation import pd_probe
+from sglang.srt.disaggregation import pd_prefill_trace, pd_probe
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
@@ -2123,6 +2123,10 @@ class DeepseekV2DecoderLayer(nn.Module):
             getattr(self, "_gfx95_quant_format", ""),
         )
 
+        trace = pd_prefill_trace.current
+        if trace is not None:
+            trace.layer = self.layer_id
+            trace.mark("attention_start")
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -2132,6 +2136,8 @@ class DeepseekV2DecoderLayer(nn.Module):
             layer_scatter_modes=self.layer_scatter_modes,
             prev_topk_indices=prev_topk_indices,
         )
+        if trace is not None:
+            trace.mark("attention_end")
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
@@ -2172,6 +2178,8 @@ class DeepseekV2DecoderLayer(nn.Module):
             _mlp_ctx = nullcontext()
 
         with _mlp_ctx:
+            if trace is not None:
+                trace.mark("mlp_start")
             hidden_states = self.mlp(
                 hidden_states,
                 forward_batch,
@@ -2179,6 +2187,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 use_reduce_scatter,
                 gemm_output_zero_allocator,
             )
+            if trace is not None:
+                trace.mark("mlp_end")
         if pd_probe.GPU is not None and not self.is_layer_sparse:
             pd_probe.tick(32)
 

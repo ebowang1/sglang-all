@@ -2819,6 +2819,12 @@ class Scheduler(
                             "pd_prefetch", None)
             if reads is not None:
                 reads.select(None if can_run_list else first_pending_read)
+            if os.getenv("SGLANG_PD_PREFILL_TRACE") == "1":
+                from sglang.srt.disaggregation import pd_prefill_trace
+
+                if pd_prefill_trace.current is not None:
+                    pd_prefill_trace.current.pending_read = first_pending_read
+                    pd_prefill_trace.current.promoted_read = reads.wanted if reads else None
         if len(can_run_list) == 0:
             return None
 
@@ -3672,6 +3678,10 @@ class Scheduler(
 
                 ret["pd_read_group"] = list(read_group_snapshot().values())
                 ret["pd_watcher_errors"] = watcher_errors(self.ps.gpu_id)
+                from sglang.srt.disaggregation import pd_prefill_trace
+
+                if pd_prefill_trace.current is not None:
+                    ret["pd_prefill_batches"] = pd_prefill_trace.current.snapshot()
 
         if (
             not self.spec_algorithm.is_none()

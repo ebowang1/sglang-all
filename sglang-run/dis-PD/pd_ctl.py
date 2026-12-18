@@ -94,6 +94,8 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
         env.update(SGLANG_PD_MAIN="1", RDMAV_FORK_SAFE="1")
         if c.PROBE:
             env["SGLANG_PD_STEP_DIR"] = str(c.ROOT / batch / node)
+            if c.P_TRACE and part == "prefill":
+                env["SGLANG_PD_PREFILL_TRACE"] = "1"
         if c.TRACE:
             out = c.ROOT / batch / node
             env["SGLANG_PD_TIMELINE"] = "1"
@@ -179,6 +181,7 @@ def local_check(node, part=None):
                   "paths.update(deep=d.__file__, store=store.__file__); ")
     if c.PREFIX != "off":
         probe += ("from mooncake.engine import PdFlow, PdWriteTarget; "
+                  "getattr(PdFlow, 'set_urgent_waiter'); "
                   "getattr(m.TransferEngine, 'set_pd_read_urgent'); ")
     probe_env = dict(os.environ, PYTHONPATH=c.LIB_ROOTS)
     probe_env["LD_PRELOAD"] = "/usr/local/nvshmem/lib/libnvshmem_host.so.3"

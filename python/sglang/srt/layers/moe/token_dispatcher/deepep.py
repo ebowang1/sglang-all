@@ -33,7 +33,7 @@ from sglang.srt.mem_cache.prefill_ep_qos import (
     run_with_completion,
 )
 from sglang.srt.disaggregation.pd_signal import current as current_pd_window
-from sglang.srt.disaggregation import pd_probe
+from sglang.srt.disaggregation import pd_prefill_trace, pd_probe
 from sglang.srt.utils import (
     get_bool_env_var,
     get_cuda_version,
@@ -971,6 +971,8 @@ class DeepEPDispatcher(BaseDispatcher):
         topk_output: TopKOutput,
     ):
         self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
+        if pd_prefill_trace.current is not None:
+            pd_prefill_trace.current.mark("dispatch_start")
         inner_state = self._get_impl().dispatch_a(
             hidden_states=hidden_states,
             topk_output=topk_output,
@@ -981,7 +983,10 @@ class DeepEPDispatcher(BaseDispatcher):
         self._update_stage(_Stage.AFTER_DISPATCH_A, _Stage.AFTER_DISPATCH_B)
         inner_state = self._dispatch_intermediate_state
         del self._dispatch_intermediate_state
-        return self._get_impl().dispatch_b(*inner_state)
+        result = self._get_impl().dispatch_b(*inner_state)
+        if pd_prefill_trace.current is not None:
+            pd_prefill_trace.current.mark("dispatch_end")
+        return result
 
     def combine(
         self,
@@ -997,6 +1002,8 @@ class DeepEPDispatcher(BaseDispatcher):
     ):
         hidden_states, topk_ids, topk_weights = combine_input
         self._update_stage(_Stage.AFTER_DISPATCH_B, _Stage.AFTER_COMBINE_A)
+        if pd_prefill_trace.current is not None:
+            pd_prefill_trace.current.mark("combine_start")
         inner_state = self._get_impl().combine_a(
             hidden_states=hidden_states,
             topk_ids=topk_ids,
@@ -1008,7 +1015,10 @@ class DeepEPDispatcher(BaseDispatcher):
         self._update_stage(_Stage.AFTER_COMBINE_A, _Stage.INITIAL)
         inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state
-        return self._get_impl().combine_b(*inner_state)
+        result = self._get_impl().combine_b(*inner_state)
+        if pd_prefill_trace.current is not None:
+            pd_prefill_trace.current.mark("combine_end")
+        return result
 
     def _get_impl(self) -> _DeepEPDispatcherImplBase:
         is_extend_in_batch = get_is_extend_in_batch()

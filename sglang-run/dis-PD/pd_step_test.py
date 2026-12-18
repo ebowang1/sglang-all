@@ -38,7 +38,7 @@ def bind(a):
         w.require(not any(any(v) for v in checks.queues(role).values()), "busy backend")
         for state in c.get(url+"/server_info")["internal_states"]:
             sig = state["pd_signal"]
-            w.require(state["pd_write_wqe_limit"] == 16
+            w.require(state["pd_write_wqe_limit"] == c.WRITE_LIMIT
                       and state["enable_pd_remote_signal"] == c.FULL
                       and not sig["self_errors"], "wrong PD gate")
             if role == "prefill":
@@ -160,6 +160,15 @@ def execute(a, waves, d):
     pilot.diagnostics(a,d)
     w.require(all(r["status"]=="passed" for r in rows),"measurement error")
     w.verify_prefetch_evidence(d)
+    if c.P_TRACE:
+        from pd_prefill_collect import join_batches
+
+        d["global_batches"], d["request_batches"] = join_batches(d, d["prefill_batches"])
+        for row in rows:
+            diag = next(r for r in d["prefetch_diagnostics"][str(row["dp_rank"])]
+                        if r["request_id"] == row["request_id"])
+            w.require(diag.get("get_count", 0) > 0 and "get_to_seen_ms" in diag,
+                      "missing L3 GET timing")
     if c.PREFIX != "off":
         d["prefix_evidence"] = prefix_evidence(rows)
         w.require(d["prefix_evidence"]["worker_before_finish"] > 0,

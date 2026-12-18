@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, List, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.disaggregation import pd_prefill_trace
+
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
@@ -106,7 +108,12 @@ class LayerDoneCounter:
                 # current and next layer even if a copy CTA is already parked.
                 self.pd_signal.mark_demand(slot[0], threshold + 2)
                 slot[1] = threshold
+        trace = getattr(self, "pd_trace", None)
+        if trace is not None:
+            trace.mark("wait_start", threshold)
         self.events[self.consumer_index].wait(threshold)
+        if trace is not None:
+            trace.mark("wait_end", threshold)
 
     def reset(self):
         self.producer_index = -1
@@ -845,6 +852,55 @@ class HiCacheController:
         else:
             raise ValueError(f"Unsupported io backend")
 
+    def _launch_load_layers(self, producer_id, host_indices, device_indices, **kwargs):
+        """Shared KV/sidecar stream ordering for plain and hybrid pools."""
+        counter = self.layer_done_counter
+        producer = counter.events[producer_id]
+        signal = counter.pd_signal
+        if signal is not None:
+            # Allocate before recording the start fence. A consumer and the
+            # load stream can outlive this generation of the rotating slot.
+            demand = torch.full((1,), 2, dtype=torch.int32, device=self.device)
+            counter.pd_progress[producer_id] = [demand, 0]
+            demand.record_stream(self.load_stream)
+        producer.start_event.record()
+        trace = pd_prefill_trace.current
+        counter.pd_trace = trace
+        with device_module.stream(self.load_stream):
+            producer.start_event.wait(self.load_stream)
+            try:
+                for i in range(self.layer_num):
+                    if signal is not None:
+                        signal.pd_demand = (demand.data_ptr(), i + 1)
+                    if trace is not None:
+                        trace.mark("load_start", i)
+                    self.mem_pool_host.load_to_device_per_layer(
+                        self.mem_pool_device, host_indices, device_indices,
+                        i, self.io_backend, **kwargs,
+                    )
+                    if (self.has_draft and host_indices.numel() > 0
+                            and i < self.mem_pool_host_draft.layer_num):
+                        self.mem_pool_host_draft.load_to_device_per_layer(
+                            self.mem_pool_device_draft, host_indices,
+                            device_indices, i, self.io_backend,
+                        )
+                    if trace is not None:
+                        trace.mark("load_end", i)
+                    # Only publish after both KV and the corresponding INDEXER.
+                    producer.complete(i)
+            finally:
+                if signal is not None:
+                    signal.pd_demand = (0, 0)
+                if host_indices.is_cuda:
+                    host_indices.record_stream(self.load_stream)
+                if device_indices.is_cuda:
+                    device_indices.record_stream(self.load_stream)
+                for transfer in kwargs.get("pool_transfers") or ():
+                    for indices in (transfer.host_indices, transfer.device_indices):
+                        if indices is not None and indices.is_cuda:
+                            indices.record_stream(self.load_stream)
+        return producer
+
     def start_loading(self) -> int:
         if len(self.load_queue) == 0:
             return -1
@@ -855,46 +911,7 @@ class HiCacheController:
             op.host_indices, op.device_indices
         )
         self.load_queue.clear()
-        producer_event = self.layer_done_counter.events[producer_id]
-        signal = self.layer_done_counter.pd_signal
-        if signal is not None:
-            # A fresh word per load generation prevents stale GPU writes
-            # when HiCache rotates its three event slots.
-            demand = torch.full((1,), 2, dtype=torch.int32, device=self.device)
-            self.layer_done_counter.pd_progress[producer_id] = [demand, 0]
-            demand.record_stream(self.load_stream)
-        producer_event.start_event.record()
-
-        with device_module.stream(self.load_stream):
-            producer_event.start_event.wait(self.load_stream)
-            for i in range(self.layer_num):
-                if signal is not None:
-                    signal.pd_demand = (demand.data_ptr(), i + 1)
-                self.mem_pool_host.load_to_device_per_layer(
-                    self.mem_pool_device,
-                    host_indices,
-                    device_indices,
-                    i,
-                    self.io_backend,
-                )
-                if self.has_draft and i < self.mem_pool_host_draft.layer_num:
-                    self.mem_pool_host_draft.load_to_device_per_layer(
-                        self.mem_pool_device_draft,
-                        host_indices,
-                        device_indices,
-                        i,
-                        self.io_backend,
-                    )
-                producer_event.complete(i)
-            if signal is not None:
-                signal.pd_demand = (0, 0)
-            # NOTE: We must save the host indices and device indices here,
-            # this is because we need to guarantee that these tensors are
-            # still alive when the load stream is executing.
-            if host_indices.is_cuda:
-                host_indices.record_stream(self.load_stream)
-            if device_indices.is_cuda:
-                device_indices.record_stream(self.load_stream)
+        producer_event = self._launch_load_layers(producer_id, host_indices, device_indices)
 
         self.ack_load_queue.append(
             HiCacheAck(
@@ -1003,12 +1020,12 @@ class HiCacheController:
     ):
         samples = getattr(operation, "pd_get_samples", None)
         if samples is not None:
-            start = time.perf_counter()
+            start = time.monotonic()
         results = self.storage_backend.batch_get_v1(
             hash_values, host_indices, extra_info
         )
         if samples is not None:
-            samples.append((time.perf_counter() - start) * 1000)
+            samples.append((start, time.monotonic()))
         inc = 0
         for i in range(len(hash_values)):
             if not results[i]:
@@ -1026,10 +1043,10 @@ class HiCacheController:
         ]
         samples = getattr(operation, "pd_get_samples", None)
         if samples is not None:
-            start = time.perf_counter()
+            start = time.monotonic()
         page_data = self.storage_backend.batch_get(hash_values, dummy_page_dst)
         if samples is not None:
-            samples.append((time.perf_counter() - start) * 1000)
+            samples.append((start, time.monotonic()))
         if page_data is None:
             return
         for i in range(len(hash_values)):
@@ -1095,14 +1112,18 @@ class HiCacheController:
                 operation = self.prefetch_buffer.get(block=True, timeout=1)
                 if operation is None:
                     continue
-                if self.pd_prefetch is None:
-                    self._page_transfer(operation)
-                elif not operation.is_terminated():
-                    with self.pd_prefetch.serving(operation):
-                        more = self._page_transfer(operation)
-                    if more and not operation.is_terminated():
-                        self.prefetch_buffer.put(operation)
-                        continue
+                if not operation.is_terminated():
+                    try:
+                        with (self.pd_prefetch.serving(operation)
+                              if self.pd_prefetch is not None else nullcontext()):
+                            more = self._page_transfer(operation)
+                    except Exception:
+                        logger.exception("L3 prefetch failed for %s", operation.request_id)
+                        operation.mark_terminate()
+                    else:
+                        if more and not operation.is_terminated():
+                            self.prefetch_buffer.put(operation)
+                            continue
                 # operation terminated by controller, release pre-allocated memory
                 self.append_host_mem_release(
                     operation.host_indices[operation.completed_tokens :]

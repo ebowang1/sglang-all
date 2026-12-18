@@ -139,6 +139,7 @@ from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_ep_qos import initialize_signal, prefill_forward_scope
+from sglang.srt.disaggregation import pd_prefill_trace
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
@@ -3608,6 +3609,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             from sglang.srt.disaggregation.pd_signal import forward_guard
 
             pd_guard = forward_guard()
+        elif pd_prefill_trace.current is not None and pd_prefill_trace.current.active:
+            pd_guard = pd_prefill_trace.current.forward()
         with ctx_mgr, self._decode_pd_credit_scope(forward_batch), pd_guard:
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph

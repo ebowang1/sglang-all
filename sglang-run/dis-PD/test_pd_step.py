@@ -59,6 +59,18 @@ class TestStepPair(unittest.TestCase):
         right=run("full",["pd_step_test.py","--width-ms","0"])
         self.assertEqual(left.returncode,0,left.stderr)
         self.assertEqual(json.loads(left.stdout),json.loads(right.stdout))
+        for arm in ("bounded", "full"):
+            depths = dict(PD_READ_WQE="24", PD_WRITE_WQE="24")
+            point = run(arm, ["pd_step_test.py", "--width-ms", "0"], **depths)
+            self.assertEqual(point.returncode, 0, point.stderr)
+            self.assertEqual(json.loads(point.stdout), json.loads(left.stdout))
+            plan = run(arm, ["pd_ctl.py", "plan", "238"], **depths)
+            env, args = json.loads(plan.stdout)["prefill"]
+            self.assertEqual(args[args.index("--pd-write-wqe-limit")+1], "24")
+            self.assertEqual(env["MAX_OUTSTANDING_WQE"], "24")
+            self.assertEqual(json.loads(args[args.index(
+                "--hicache-storage-backend-extra-config")+1])["l3_read_wqe_limit"], 24)
+        self.assertNotEqual(run("bounded", ["pd_step_test.py"], PD_WRITE_WQE="24").returncode, 0)
         for arm in ("bounded","full"):
             for node,role in (("238","prefill"),("16","decode")):
                 env,argv=json.loads(run(arm,["pd_ctl.py","plan",node]).stdout)[role]

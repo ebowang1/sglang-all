@@ -14,7 +14,7 @@ from dataclasses import replace
 
 MODE = os.getenv("SGLANG_PD_PREFIX_MODE", "off")
 PAGES = int(os.getenv("SGLANG_PD_PREFIX_PAGES", "64"))
-MAX_BLOCK_US = int(os.getenv("SGLANG_PD_MAX_BLOCK_US", "2000"))
+MAX_BLOCK_US = int(os.getenv("SGLANG_PD_MAX_BLOCK_US", "50000"))
 
 
 def validate(args):
@@ -41,6 +41,7 @@ class RequestFlow:
     """Sender lifetime spans the notifier and every synchronous page send."""
     def __init__(self, native):
         self.native = native
+        self.queue = None
         self.prefix_pages = 0
         self.first_send = 0.0
         self.prefix_done = 0.0
@@ -51,6 +52,8 @@ class RequestFlow:
 
     def promote(self):
         self.native.promote()
+        if self.queue is not None:
+            self.queue.refresh()
 
     def record_done(self, chunk):
         if self.prefix_pages and chunk.index_slice.stop == self.prefix_pages:
@@ -64,14 +67,34 @@ class RoomQueue:
         self.rooms = {}
         self.cv = threading.Condition()
         self.burst = 0
+        self.active = None
+
+    def _inherit(self):
+        if self.active is None:
+            return
+        room, flow = self.active
+        flow.native.set_urgent_waiter(
+            not flow.urgent and any(k != room and q[0].pd_flow.urgent
+                                    for k, q in self.rooms.items()))
+
+    def refresh(self):
+        with self.cv:
+            self._inherit()
 
     def put(self, chunk):
         with self.cv:
+            if isinstance(chunk.pd_flow, RequestFlow):
+                chunk.pd_flow.queue = self
             self.rooms.setdefault(chunk.room, deque()).append(chunk)
+            if chunk.pd_flow.urgent:
+                self._inherit()
             self.cv.notify()
 
     def get(self):
         with self.cv:
+            if self.active is not None:
+                self.active[1].native.set_urgent_waiter(False)
+                self.active = None
             self.cv.wait_for(lambda: bool(self.rooms))
             room = next(iter(self.rooms))
             urgent = next((key for key, q in self.rooms.items()
@@ -85,6 +108,9 @@ class RoomQueue:
             chunk = q.popleft()
             if q:
                 self.rooms[room] = q
+            if isinstance(chunk.pd_flow, RequestFlow):
+                self.active = (room, chunk.pd_flow)
+                self._inherit()
             return chunk
 
 

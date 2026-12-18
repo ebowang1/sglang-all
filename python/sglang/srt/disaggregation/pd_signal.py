@@ -150,6 +150,10 @@ def install(manager):
     global _runtime
     from mooncake.engine import PdSignalLink
 
+    if manager.server_args.disaggregation_mode == "prefill" and _PROBE:
+        from sglang.srt.disaggregation import pd_prefill_trace
+
+        pd_prefill_trace.init()
     _runtime = SessionLinks(manager, PdSignalLink, _decode)
     return _runtime
 
@@ -263,7 +267,7 @@ class SessionLinks:
                 data.update(self.prefix_stats)
                 data.update(prefix_mode=os.getenv("SGLANG_PD_PREFIX_MODE", "off"),
                             prefix_pages=int(os.getenv("SGLANG_PD_PREFIX_PAGES", "64")),
-                            max_block_us=int(os.getenv("SGLANG_PD_MAX_BLOCK_US", "2000")),
+                            max_block_us=int(os.getenv("SGLANG_PD_MAX_BLOCK_US", "50000")),
                             cache_policy=os.getenv("SGLANG_PD_CACHE_POLICY", "off"))
                 data.update(self_errors=self.errors, **affinity)
                 return data

@@ -269,6 +269,9 @@ def prepare_mlp_sync_batch_raw(
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
 
     if batch_to_gather is not None:
+        if os.getenv("SGLANG_PD_PREFILL_TRACE") == "1" and not skip_all_gather:
+            # _update_gather_batch can replace this vector by the local length.
+            batch_to_gather.pd_token_vector = list(mlp_sync_info.global_num_tokens)
         if enable_prefill_ep_qos and dp_size > 1:
             batch_to_gather.all_extend_in_batch = all_extend_in_batch
             batch_to_gather.ep_qos_eligible = ep_qos_eligible
