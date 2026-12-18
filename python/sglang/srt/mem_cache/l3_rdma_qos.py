@@ -128,6 +128,11 @@ def register_engine(
             group.ranks,
             group.limit,
         )
+    if os.getenv("SGLANG_PD_CACHE_POLICY") in ("both", "l3"):
+        if group is None or direction != "all":
+            raise ValueError("adaptive PD prefetch needs a native READ group and PUT watcher")
+        # Avoid a second, unconditional endpoint pause on urgent GETs.
+        rules = [(src, target, dst, "write") for src, target, dst, _ in rules]
     register_engine_rules_for_owner(shared_engine, "l3", rules)
 
 

@@ -75,6 +75,16 @@ require(not PROBE or (MAIN and ARM in ("bounded", "full") and not TRACE),
 require(not TRACE or MAIN, "PD_MAIN_TRACE requires PD_MAIN=1")
 require(not MAIN or PROBE or ARM in ("default", "full"), "PD_MAIN compares native default with full")
 BOUNDED = ARM != "default"
+PREFIX = os.getenv("PD_PREFIX_MODE", "off")
+PREFIX_PAGES = int(os.getenv("PD_PREFIX_PAGES", "64"))
+MAX_BLOCK_US = int(os.getenv("PD_MAX_BLOCK_US", "2000"))
+CACHE_POLICY = os.getenv("PD_CACHE_POLICY", "off")
+require(PREFIX in ("off", "early", "selective") and 1 <= PREFIX_PAGES <= 4096
+        and 1 <= MAX_BLOCK_US <= 1000000 and (PREFIX == "off" or BOUNDED),
+        "invalid PD prefix policy or baseline")
+require(CACHE_POLICY in ("off", "l3", "h2d", "both")
+        and (CACHE_POLICY == "off" or PREFIX == "selective"),
+        "adaptive cache requires selective PD")
 READ_LIMIT = int(os.getenv("PD_READ_WQE", "16")) if BOUNDED else 0
 WRITE_LIMIT = int(os.getenv("PD_WRITE_WQE", "16")) if BOUNDED else 0
 GID = int(os.getenv("PD_SIGNAL_GID", "3"))
@@ -116,6 +126,9 @@ if MAIN:
     SETTINGS.update(experiment="glm64k-burst/v1", trace=TRACE, stream_interval=1)
 if PROBE:
     SETTINGS.update(step_probe=True)
+if PREFIX != "off":
+    SETTINGS.update(prefix_mode=PREFIX, prefix_pages=PREFIX_PAGES,
+                    max_block_us=MAX_BLOCK_US, cache_policy=CACHE_POLICY)
 if AFFINITY:
     SETTINGS.update(gpu_hcas=GPU_HCAS, store_hcas=STORE_IB, match_peer_hca=True)
 CONFIG_ID = digest([SETTINGS, ARM])

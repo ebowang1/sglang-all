@@ -122,6 +122,12 @@ def inspect_role(raw, role, batch, a):
                         "Default-WQE16 must have no dynamic PD signals or blocks")
             if is_p:
                 pd = st["pd_signal"]
+                if c.PREFIX != "off":
+                    require(pd.get("prefix_mode") == c.PREFIX
+                            and pd.get("prefix_pages") == c.PREFIX_PAGES
+                            and pd.get("max_block_us") == c.MAX_BLOCK_US
+                            and pd.get("cache_policy") == (c.CACHE_POLICY if c.FULL else "off")
+                            and "pd_quanta" in pd, "incorrect PD scheduling policy")
                 require(pd["limit"] == c.WRITE_LIMIT and pd["peak"] <= c.WRITE_LIMIT
                         and not pd["timeouts"], "invalid PD WRITE gate")
                 group, = st["pd_read_group"]

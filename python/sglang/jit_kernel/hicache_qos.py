@@ -32,7 +32,7 @@ def _marker_module() -> Module:
 def _copy_module(vec_bytes: int, unroll: int) -> Module:
     args = make_cpp_args(vec_bytes, unroll)
     return load_jit(
-        "hicache_qos_copy",
+        "hicache_qos_copy_v2",
         *args,
         cuda_files=["hicache_qos.cuh"],
         cuda_wrappers=[
@@ -168,6 +168,10 @@ class HiCacheQosSignal:
         """Sticky diagnostic. Only read after synchronizing *both* copy streams."""
         return bool(self._words[1].item())
 
+    def mark_demand(self, word, layer):
+        word.record_stream(torch.cuda.current_stream(self.device))
+        self._marker.write_read_group(self._anchor, word.data_ptr(), layer)
+
     def _metadata(self, tensor, dtypes, name):
         if (
             tensor.device != self.device
@@ -259,6 +263,7 @@ class HiCacheQosSignal:
                 ds,
                 src_max,
                 dst_max,
+                *getattr(self, "pd_demand", (0, 0)),
             )
 
     def offload_all(
@@ -307,4 +312,5 @@ class HiCacheQosSignal:
                 ds,
                 limit // ss,
                 limit // ds,
+                0, 0,
             )

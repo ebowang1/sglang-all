@@ -75,6 +75,30 @@ def pair(left, right):
     right["paired_bounded_sha256"] = w.digest(left)
 
 
+def prefix_evidence(rows):
+    result = dict(measured=len(rows), dispatched=0, worker_before_finish=0,
+                  completed_before_finish=0, fallback=0, tokens=0)
+    for row in rows:
+        p = row["prefill_timing"]
+        tokens = p["pd_prefix_tokens"]
+        if not tokens:
+            result["fallback"] += 1
+            continue
+        ready, submitted, first, done, ack = (
+            p[name] for name in ("pd_prefix_ready", "pd_first_chunk", "pd_first_send",
+                                 "pd_prefix_done", "prefill_kv_transfer_finish_time"))
+        finish = p["prefill_finished_time"]
+        w.require(0 < ready <= submitted <= first <= done <= ack and 0 < finish <= ack,
+                  "invalid early PD timing")
+        w.require(tokens == row["expected_prefix"] and tokens % 64 == 0
+                  and tokens < row["input_len"], "incorrect prefix page coverage")
+        result["dispatched"] += 1
+        result["tokens"] += tokens
+        result["worker_before_finish"] += int(first < finish)
+        result["completed_before_finish"] += int(done < finish)
+    return result
+
+
 def execute(a, waves, d):
     checks.admit(a, d)
     if a.paired_bounded:
@@ -136,6 +160,10 @@ def execute(a, waves, d):
     pilot.diagnostics(a,d)
     w.require(all(r["status"]=="passed" for r in rows),"measurement error")
     w.verify_prefetch_evidence(d)
+    if c.PREFIX != "off":
+        d["prefix_evidence"] = prefix_evidence(rows)
+        w.require(d["prefix_evidence"]["worker_before_finish"] > 0,
+                  "no observed PD worker start before Prefill finish")
     try:
         pilot.verify_signals(d)
     except ValueError as error:

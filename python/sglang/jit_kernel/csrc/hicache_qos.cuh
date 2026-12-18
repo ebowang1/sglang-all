@@ -87,10 +87,16 @@ inline void write(tvm::ffi::TensorView anchor, int64_t address, bool paused) {
   host::LaunchKernel(1, 1, anchor.device())(mark, reinterpret_cast<uint32_t*>(address), uint32_t(paused));
 }
 
-SGL_DEVICE void control(uint32_t* signal, SharedWord gate, SharedWord done) {
+SGL_DEVICE uint32_t copy_pause(uint32_t* signal, const uint32_t* demand, uint32_t layer) {
+  const uint32_t pause = read_signal(signal);
+  return pause && (!demand || read_signal(demand) < layer);
+}
+
+SGL_DEVICE void control(uint32_t* signal, SharedWord gate, SharedWord done,
+                        const uint32_t* demand, uint32_t layer) {
   uint64_t since = 0;
   while (done.load(cuda::memory_order_relaxed) != kCopyWarps) {
-    const uint32_t pause = read_signal(signal);
+    const uint32_t pause = copy_pause(signal, demand, layer);
     if (pause) {
       const uint64_t now = now_ns();
       if (!since) since = now;
@@ -134,6 +140,8 @@ struct CopyParams {
   const void *src_indices, *dst_indices;
   int64_t count, layers, bytes, src_stride, dst_stride, src_max, dst_max;
   bool src_i32, dst_i32;
+  const uint32_t* demand;
+  uint32_t layer;
 };
 
 SGL_DEVICE int64_t index_at(const void* ptr, bool i32, int64_t i) {
@@ -146,14 +154,14 @@ __global__ __launch_bounds__(kThreads) void transfer(CopyParams p) {
   constexpr int kAlignment = kBytes ? 128 / kLanes : 8;
   __shared__ uint32_t paused, finished;
   if (!threadIdx.x) {
-    paused = read_signal(p.signal);  // a kernel launched under PAUSE must not leak its first tile
+    paused = copy_pause(p.signal, p.demand, p.layer);
     finished = 0;
   }
   __syncthreads();
   SharedWord gate(paused), done(finished);
   const int warp = threadIdx.x / 32;
   if (!warp) {
-    if (!threadIdx.x) control(p.signal, gate, done);
+    if (!threadIdx.x) control(p.signal, gate, done, p.demand, p.layer);
     return;
   }
 
@@ -214,13 +222,16 @@ void copy(
     int64_t src_stride,
     int64_t dst_stride,
     int64_t src_max,
-    int64_t dst_max) {
+    int64_t dst_max,
+    int64_t demand,
+    int64_t layer) {
   const int64_t count = src_indices.size(0);
   if (!count || !layers) return;
   const CopyParams p{
       reinterpret_cast<uint32_t*>(signal), static_cast<uintptr_t>(src), static_cast<uintptr_t>(dst),
       src_indices.data_ptr(), dst_indices.data_ptr(), count, layers, bytes, src_stride, dst_stride, src_max, dst_max,
-      src_indices.dtype().bits == 32, dst_indices.dtype().bits == 32};
+      src_indices.dtype().bits == 32, dst_indices.dtype().bits == 32,
+      reinterpret_cast<const uint32_t*>(demand), static_cast<uint32_t>(layer)};
   const int blocks = std::min<int64_t>(kQuota, 1 + (count - 1) / (kCopyWarps * kUnroll));
   host::LaunchKernel(blocks, kThreads, src_indices.device())(transfer<kBytes, kUnroll, kTable>, p);
 }

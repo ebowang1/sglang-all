@@ -589,6 +589,10 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     prefill_transfer_queue_entry_time: float = 0.0
     prefill_kv_transfer_finish_time: float = 0.0
     pd_first_chunk: float = 0.0
+    pd_prefix_ready: float = 0.0
+    pd_first_send: float = 0.0
+    pd_prefix_done: float = 0.0
+    pd_prefix_tokens: int = 0
     pd_first_decode_done: float = 0.0
     pd_first_decode_start: float = 0.0
 
@@ -639,6 +643,8 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             stamps = {k: getattr(self, k) for k in (
                 "prefill_bootstrap_queue_entry_time", "wait_queue_entry_time",
                 "forward_entry_time", "prefill_finished_time", "pd_first_chunk",
+                "pd_prefix_ready", "pd_prefix_tokens",
+                "pd_first_send", "pd_prefix_done",
                 "prefill_kv_transfer_finish_time", "decode_prealloc_queue_entry_time",
                 "decode_transfer_queue_entry_time", "decode_prebuilt_finish_time",
                 "pd_first_decode_start", "pd_first_decode_done")}
@@ -715,6 +721,10 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def reset_prefill_retry_time(self):
         self.pd_first_chunk = 0.0
+        self.pd_prefix_ready = 0.0
+        self.pd_first_send = 0.0
+        self.pd_prefix_done = 0.0
+        self.pd_prefix_tokens = 0
         self.wait_queue_entry_time = 0.0
         self.forward_entry_time = 0.0
         self.prefill_finished_time = 0.0

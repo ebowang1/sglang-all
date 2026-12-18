@@ -107,6 +107,11 @@ def plan(node, part, batch, build="DRY_RUN", model_hash="DRY_RUN", native="DRY_R
         if c.FULL:
             args.append("--enable-pd-remote-signal")
         if part == "prefill":
+            if c.PREFIX != "off":
+                env.update(SGLANG_PD_PREFIX_MODE=c.PREFIX,
+                           SGLANG_PD_PREFIX_PAGES=str(c.PREFIX_PAGES),
+                           SGLANG_PD_MAX_BLOCK_US=str(c.MAX_BLOCK_US),
+                           SGLANG_PD_CACHE_POLICY=c.CACHE_POLICY if c.FULL else "off")
             env.update(QOS_EP_WINDOW="early_read", SGLANG_L3_QOS_LOCAL_RANKS="1",
                        MAX_OUTSTANDING_WQE=str(c.READ_LIMIT))
             if c.FULL:
@@ -172,6 +177,9 @@ def local_check(node, part=None):
                   "import torch, deep_ep_cpp as d, mooncake.store as store; "
                   "getattr(d, 'set_data_window'); "
                   "paths.update(deep=d.__file__, store=store.__file__); ")
+    if c.PREFIX != "off":
+        probe += ("from mooncake.engine import PdFlow, PdWriteTarget; "
+                  "getattr(m.TransferEngine, 'set_pd_read_urgent'); ")
     probe_env = dict(os.environ, PYTHONPATH=c.LIB_ROOTS)
     probe_env["LD_PRELOAD"] = "/usr/local/nvshmem/lib/libnvshmem_host.so.3"
     if c.LIB_DIRS:

@@ -2737,6 +2737,7 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         # Get requests from the waiting queue to a new prefill batch
+        first_pending_read = None
         for req in self.waiting_queue:
             if self.enable_lora and not self._can_schedule_lora_req(req, running_loras):
                 continue
@@ -2760,6 +2761,8 @@ class Scheduler(
             if self.enable_hicache_storage:
                 prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
                 if not prefetch_done:
+                    if first_pending_read is None:
+                        first_pending_read = req.rid
                     # skip staging requests that are ongoing prefetch
                     continue
 
@@ -2811,6 +2814,11 @@ class Scheduler(
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
+        if self.enable_hicache_storage:
+            reads = getattr(getattr(self.tree_cache, "cache_controller", None),
+                            "pd_prefetch", None)
+            if reads is not None:
+                reads.select(None if can_run_list else first_pending_read)
         if len(can_run_list) == 0:
             return None
 

@@ -249,6 +249,12 @@ def verify_signals(report):
         posted=delta("prefill", "posted"), local_blocks=delta("prefill", "local_blocks"),
         remote_blocks=delta("prefill", "remote_blocks"))
     require(evidence["posted"] > 0, "missing measured PD WRITE")
+    if c.PREFIX != "off":
+        for key in ("prefix_requests", "prefix_tokens", "prefix_late", "promotions",
+                    "pd_quanta", "urgent_checks", "quantum_escapes"):
+            evidence[key] = delta("prefill", key)
+        if c.PREFIX == "selective":
+            require(evidence["pd_quanta"] > 0, "no request-level PD admission")
     if c.FULL:
         evidence.update(sent=delta("decode", "sent"), skipped=delta("decode", "skipped"),
                         observed=delta("prefill", "observations"))

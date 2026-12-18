@@ -14,6 +14,7 @@ from typing import List, Optional, Tuple, Union
 import numpy as np
 import numpy.typing as npt
 from prometheus_client import Counter
+from sglang.srt.disaggregation import pd_prefix
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import (
@@ -179,6 +180,14 @@ class MooncakeKVManager(CommonKVManager):
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.enable_trace = server_args.enable_trace
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            pd_prefix.validate(server_args)
+            self.flow_factory = None
+            if pd_prefix.MODE != "off":
+                from mooncake.engine import PdFlow
+
+                if not self.is_mla_backend or self.attn_cp_size != 1 or self.enable_staging:
+                    raise ValueError("early PD requires a direct MLA sender, CP=1")
+                self.flow_factory = lambda: pd_prefix.RequestFlow(PdFlow())
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
             self.session_lock = threading.Lock()
@@ -192,7 +201,8 @@ class MooncakeKVManager(CommonKVManager):
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
             self.transfer_queues: List[FastQueue] = [
-                FastQueue() for _ in range(transfer_queue_size)
+                (pd_prefix.RoomQueue() if self.flow_factory else FastQueue())
+                for _ in range(transfer_queue_size)
             ]
             assert transfer_thread_pool_size >= transfer_queue_size, (
                 f"The environment variable SGLANG_DISAGGREGATION_THREAD_POOL_SIZE={transfer_thread_pool_size} must be "
@@ -699,13 +709,17 @@ class MooncakeKVManager(CommonKVManager):
                 )
                 for (src_ptr, dst_ptr, item_len) in layers_params
             ]
-            for future in concurrent.futures.as_completed(futures):
-                status = future.result()
-                if status != 0:
-                    for f in futures:
-                        f.cancel()
-                    return status
-            return 0
+            # The target's admission scope must outlive every layer worker,
+            # including threads already running when another layer fails.
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    status = future.result()
+                    if status != 0:
+                        return status
+                return 0
+            finally:
+                if self.flow_factory:
+                    concurrent.futures.wait(futures)
         else:
             # Combining all layers' params in one batch transfer is more efficient
             # compared to using multiple threads
@@ -1267,7 +1281,10 @@ class MooncakeKVManager(CommonKVManager):
 
                         # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
                         # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
-                        if len(chunked_dst_kv_indice) < len(
+                        mismatch = self.flow_factory is not None and (
+                            len(chunked_dst_kv_indice) != len(kv_chunk.prefill_kv_indices)
+                        )
+                        if not mismatch and len(chunked_dst_kv_indice) < len(
                             kv_chunk.prefill_kv_indices
                         ):
                             logger.warning(
@@ -1280,7 +1297,9 @@ class MooncakeKVManager(CommonKVManager):
                         target_rank_registration_info: KVArgsRegisterInfo = (
                             self.decode_kv_args_table[req.mooncake_session_id]
                         )
-                        if len(kv_chunk.prefill_kv_indices) == 0:
+                        if mismatch:
+                            ret = -1
+                        elif len(kv_chunk.prefill_kv_indices) == 0:
                             ret = 0
                         elif self.is_mla_backend or (
                             self.attn_tp_size
@@ -1293,7 +1312,12 @@ class MooncakeKVManager(CommonKVManager):
                                 pages = len(kv_chunk.prefill_kv_indices)
                                 size = pages * sum(self.kv_args.kv_item_lens)
                                 scope = nvtx.range(f"PD_MAIN:PD:{kv_chunk.room}:{size}")
-                            with scope:
+                            with scope, pd_prefix.admission(
+                                self.pd_links, req.mooncake_session_id, kv_chunk
+                            ):
+                                flow = getattr(kv_chunk, "pd_flow", None)
+                                if flow is not None and not flow.first_send:
+                                    flow.first_send = time.perf_counter()
                                 ret = self.send_kvcache(
                                     req.mooncake_session_id,
                                     kv_chunk.prefill_kv_indices,
@@ -1301,6 +1325,8 @@ class MooncakeKVManager(CommonKVManager):
                                     chunked_dst_kv_indice,
                                     executor,
                                 )
+                                if ret == 0 and flow is not None:
+                                    flow.record_done(kv_chunk)
                         elif (
                             self.enable_staging
                             and staging_strategy is not None
@@ -1331,6 +1357,10 @@ class MooncakeKVManager(CommonKVManager):
                                 target_rank_registration_info.dst_kv_item_len,
                                 executor,
                             )
+                        if ret == 0 and kv_chunk.is_last_chunk and kv_chunk.state_indices:
+                            ret = self.maybe_send_extra(
+                                req, kv_chunk.state_indices, executor, target_rank_registration_info
+                            )
                         if ret != 0:
                             with self.session_lock:
                                 self.session_failures[req.mooncake_session_id] += 1
@@ -1356,14 +1386,6 @@ class MooncakeKVManager(CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
-                            if kv_chunk.state_indices:
-                                self.maybe_send_extra(
-                                    req,
-                                    kv_chunk.state_indices,
-                                    executor,
-                                    target_rank_registration_info,
-                                )
-
                             # Only the last chunk we need to send the aux data
                             ret = self.send_aux(
                                 req,
@@ -1646,6 +1668,7 @@ class MooncakeKVManager(CommonKVManager):
         aux_index: Optional[int] = None,
         state_indices: Optional[List] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        pd_flow=None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
@@ -1675,7 +1698,8 @@ class MooncakeKVManager(CommonKVManager):
         if trace_ctx is None:
             trace_ctx = TraceNullContext()
 
-        self.transfer_queues[shard_idx].put(
+        pd_prefix.enqueue(
+            self.transfer_queues[shard_idx],
             TransferKVChunk(
                 room=bootstrap_room,
                 prefill_kv_indices=kv_indices,
@@ -1684,7 +1708,8 @@ class MooncakeKVManager(CommonKVManager):
                 prefill_aux_index=aux_index,
                 state_indices=state_indices,
                 trace_ctx=trace_ctx,
-            )
+            ),
+            pd_flow,
         )
 
     def get_session_id(self):
@@ -1748,6 +1773,7 @@ class MooncakeKVSender(CommonKVSender):
         super().__init__(mgr, bootstrap_addr, bootstrap_room, dest_tp_ranks, pp_rank)
         self.conclude_state = None
         self.init_time = time.time()
+        self.pd_flow = mgr.flow_factory() if mgr.flow_factory else None
         self._init_trace_ctx()
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
@@ -1769,6 +1795,7 @@ class MooncakeKVSender(CommonKVSender):
                 index_slice,
                 False,
                 trace_ctx=self.trace_ctx.copy_for_thread(),
+                pd_flow=self.pd_flow,
             )
         else:
             self.kv_mgr.add_transfer_request(
@@ -1779,6 +1806,7 @@ class MooncakeKVSender(CommonKVSender):
                 aux_index=self.aux_index,
                 state_indices=state_indices,
                 trace_ctx=self.trace_ctx.copy_for_thread(),
+                pd_flow=self.pd_flow,
             )
         self._record_transfer_indices(kv_indices, state_indices)
 

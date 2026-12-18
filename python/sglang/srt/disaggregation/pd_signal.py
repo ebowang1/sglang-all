@@ -183,6 +183,9 @@ class SessionLinks:
         self.lock = threading.Lock()
         self.pending = {}
         self.bound = {}
+        self.write_targets = {}
+        self.prefix_stats = dict(prefix_requests=0, prefix_tokens=0,
+                                 prefix_late=0, promotions=0)
         if _PROBE:
             self.gpu = int(manager.kv_args.gpu_id)
             self.probe_targets = {}
@@ -228,8 +231,9 @@ class SessionLinks:
             if self.remote:
                 link = self.factory(self.device, self.gid, True)
                 link.connect(msg["peer"])
-            self.engine.register_pd_write_target(session, list(zip(addresses, sizes)),
-                                                 self.limit, link)
+            target = self.engine.register_pd_write_target(
+                session, list(zip(addresses, sizes)), self.limit, link)
+            self.write_targets[session] = target
             if _PROBE:
                 if registration.dst_gpu_id < 0:
                     raise ValueError("Missing PD destination GPU")
@@ -256,6 +260,11 @@ class SessionLinks:
             affinity = dict(device=self.device, gpu=self.gpu) if self.affinity else {}
             if self.is_p:
                 data = self.engine.pd_write_stats()
+                data.update(self.prefix_stats)
+                data.update(prefix_mode=os.getenv("SGLANG_PD_PREFIX_MODE", "off"),
+                            prefix_pages=int(os.getenv("SGLANG_PD_PREFIX_PAGES", "64")),
+                            max_block_us=int(os.getenv("SGLANG_PD_MAX_BLOCK_US", "2000")),
+                            cache_policy=os.getenv("SGLANG_PD_CACHE_POLICY", "off"))
                 data.update(self_errors=self.errors, **affinity)
                 return data
             data = dict(registered=sum(event.is_set() for _, event in self.pending.values()),

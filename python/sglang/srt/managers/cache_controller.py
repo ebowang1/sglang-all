@@ -79,6 +79,8 @@ class LayerDoneCounter:
         # extra producer and consumer counters for overlap mode
         self.num_counters = 3
         self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
+        self.pd_signal = None
+        self.pd_progress = [None] * self.num_counters
         self.producer_index = -1
         self.consumer_index = -1
 
@@ -97,6 +99,13 @@ class LayerDoneCounter:
     def wait_until(self, threshold: int):
         if self.consumer_index < 0:
             return
+        if self.pd_signal is not None:
+            slot = self.pd_progress[self.consumer_index]
+            if slot is not None and threshold > slot[1]:
+                # Marker is ordered BEFORE the consumer's wait. Publish the
+                # current and next layer even if a copy CTA is already parked.
+                self.pd_signal.mark_demand(slot[0], threshold + 2)
+                slot[1] = threshold
         self.events[self.consumer_index].wait(threshold)
 
     def reset(self):
@@ -339,6 +348,10 @@ class HiCacheController:
             )
         self.layer_num = self.mem_pool_device.layer_num
         self.layer_done_counter = LayerDoneCounter(self.layer_num)
+        if os.getenv("SGLANG_PD_CACHE_POLICY") in ("h2d", "both"):
+            if self._prefill_ep_qos_signal is None:
+                raise ValueError("adaptive H2D requires Prefill EP markers")
+            self.layer_done_counter.pd_signal = self._prefill_ep_qos_signal
         self.mem_pool_device.register_layer_transfer_counter(self.layer_done_counter)
 
         if write_policy not in [
@@ -843,11 +856,20 @@ class HiCacheController:
         )
         self.load_queue.clear()
         producer_event = self.layer_done_counter.events[producer_id]
+        signal = self.layer_done_counter.pd_signal
+        if signal is not None:
+            # A fresh word per load generation prevents stale GPU writes
+            # when HiCache rotates its three event slots.
+            demand = torch.full((1,), 2, dtype=torch.int32, device=self.device)
+            self.layer_done_counter.pd_progress[producer_id] = [demand, 0]
+            demand.record_stream(self.load_stream)
         producer_event.start_event.record()
 
         with device_module.stream(self.load_stream):
             producer_event.start_event.wait(self.load_stream)
             for i in range(self.layer_num):
+                if signal is not None:
+                    signal.pd_demand = (demand.data_ptr(), i + 1)
                 self.mem_pool_host.load_to_device_per_layer(
                     self.mem_pool_device,
                     host_indices,
@@ -864,6 +886,8 @@ class HiCacheController:
                         self.io_backend,
                     )
                 producer_event.complete(i)
+            if signal is not None:
+                signal.pd_demand = (0, 0)
             # NOTE: We must save the host indices and device indices here,
             # this is because we need to guarantee that these tensors are
             # still alive when the load stream is executing.
@@ -1026,7 +1050,9 @@ class HiCacheController:
     def _page_transfer(self, operation):
         # Transfer batch by batch
         prefix_keys = operation.prefix_keys
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        adaptive = getattr(self, "pd_prefetch", None)
+        start = operation.completed_tokens // self.page_size if adaptive else 0
+        for i in range(start, len(operation.hash_value), STORAGE_BATCH_SIZE):
             batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
@@ -1057,6 +1083,8 @@ class HiCacheController:
 
             if prefix_keys and len(prefix_keys) > 0:
                 prefix_keys += batch_hashes
+            if adaptive:
+                return i + len(batch_hashes) < len(operation.hash_value)
 
     def prefetch_io_aux_func(self):
         """
@@ -1067,7 +1095,14 @@ class HiCacheController:
                 operation = self.prefetch_buffer.get(block=True, timeout=1)
                 if operation is None:
                     continue
-                self._page_transfer(operation)
+                if self.pd_prefetch is None:
+                    self._page_transfer(operation)
+                elif not operation.is_terminated():
+                    with self.pd_prefetch.serving(operation):
+                        more = self._page_transfer(operation)
+                    if more and not operation.is_terminated():
+                        self.prefetch_buffer.put(operation)
+                        continue
                 # operation terminated by controller, release pre-allocated memory
                 self.append_host_mem_release(
                     operation.host_indices[operation.completed_tokens :]
@@ -1119,7 +1154,13 @@ class HiCacheController:
         """
         Manage prefetching operations from storage backend to host memory.
         """
-        self.prefetch_buffer = Queue()
+        self.pd_prefetch = None
+        if os.getenv("SGLANG_PD_CACHE_POLICY") in ("l3", "both"):
+            from sglang.srt.mem_cache.pd_prefetch import PrefetchQueue
+
+            shared = self.storage_backend._shared_mooncake_transfer_engine
+            self.pd_prefetch = PrefetchQueue(shared.engine.set_pd_read_urgent)
+        self.prefetch_buffer = self.pd_prefetch or Queue()
         self.prefetch_io_aux_thread = threading.Thread(
             target=self.prefetch_io_aux_func, daemon=True
         )

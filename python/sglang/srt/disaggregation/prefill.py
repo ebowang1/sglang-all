@@ -55,6 +55,7 @@ from sglang.srt.managers.schedule_batch import (
     Req,
     ScheduleBatch,
 )
+from sglang.srt.disaggregation import pd_prefix
 from sglang.srt.mem_cache.common import (
     kv_to_page_indices,
     kv_to_page_num,
@@ -423,6 +424,7 @@ class SchedulerDisaggregationPrefillMixin:
 
         if batch:
             set_schedule_time_batch(batch)
+            pd_prefix.prepare(self, batch)
 
         return batch
 
@@ -578,11 +580,20 @@ class SchedulerDisaggregationPrefillMixin:
                 idx: poll for (idx, _), poll in zip(optimistic_reqs, polls)
             }
 
+        # Promote the whole finished batch before any one tail stages DSA
+        # metadata or performs a host copy.
+        if pd_prefix.MODE != "off":
+            for req in batch.reqs:
+                flow = getattr(req.disagg_kv_sender, "pd_flow", None)
+                if flow is not None and req.inflight_middle_chunks <= 0:
+                    flow.promote()
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
+                if pd_prefix.MODE != "off":
+                    pd_prefix.finish(req)
 
                 # For optimistic requests, check bootstrap before side effects
                 if i in optimistic_polls:
@@ -726,6 +737,7 @@ class SchedulerDisaggregationPrefillMixin:
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
                 undone_reqs.append(req)
             elif poll == KVPoll.Success:  # transfer done
+                pd_prefix.collect(req)
                 release_kv_cache(req, self.tree_cache)  # unlock the tree
                 req.finished_reason = FINISH_LENGTH(length=0)
                 # FIXME: clean up req's data in transfer engine
