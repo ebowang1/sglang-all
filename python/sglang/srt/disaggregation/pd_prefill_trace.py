@@ -114,6 +114,7 @@ class Trace:
                    requests=[r.rid for r in batch.reqs],
                    extend=list(batch.extend_lens or []),
                    pending_read=getattr(self, "pending_read", None),
+                   pending_read_source=getattr(self, "pending_read_source", None),
                    promoted_read=getattr(self, "promoted_read", None),
                    select_ns=self.select_ns, sync_ns=self.sync_ns,
                    selected_ns=time.perf_counter_ns())

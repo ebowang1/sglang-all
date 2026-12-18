@@ -71,6 +71,7 @@ def flatten(report, output, rank_dirs):
             common = dict(batch_id=seq, tp=tp, dp=dp)
             rows.append(dict(**common, mode=row["mode"], requests=row["requests"],
                              pending_read=row["pending_read"], promoted_read=row["promoted_read"],
+                             pending_read_source=row.get("pending_read_source"),
                              select_ms=(row["sync_ns"]-row["select_ns"])/1e6,
                              dp_sync_ms=(row["selected_ns"]-row["sync_ns"])/1e6,
                              prepare_ms=(row["launch_ns"]-row["selected_ns"])/1e6,

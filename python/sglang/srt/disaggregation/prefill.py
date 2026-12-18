@@ -409,6 +409,48 @@ class SchedulerDisaggregationPrefillMixin:
             if room is not None and room in kv_mgr.transfer_infos:
                 prefetch(room)
 
+    def _select_pd_read(self: Scheduler, local_batch, trace):
+        """Choose at most one local GET before DP sync can create an IDLE batch."""
+        tree = self.tree_cache
+        reads = getattr(getattr(tree, "cache_controller", None), "pd_prefetch", None)
+        if reads is None and trace is None:
+            return
+
+        pending = source = None
+        ongoing = getattr(tree, "ongoing_prefetch", None)
+        if ongoing and (local_batch is None or trace is not None):
+            for stage, queue in (
+                ("waiting", self.waiting_queue),
+                ("bootstrap", self.disagg_prefill_bootstrap_queue.queue),
+            ):
+                for req in queue:
+                    entry = ongoing.get(req.rid)
+                    if entry is None or is_aborted(req):
+                        continue
+                    # Only inspect local state. check_prefetch_progress also
+                    # performs collectives and releases pages, and must remain
+                    # exclusively in the normal admission path.
+                    op = entry[-1]
+                    if op.host_indices is None or op.is_terminated():
+                        continue
+                    hit = getattr(op, "storage_hit_length", None)
+                    if hit == 0 or (
+                        hit is not None and op.completed_tokens >= hit
+                        and getattr(op, "pool_transfers_done", True)
+                    ):
+                        continue
+                    pending, source = req.rid, stage
+                    break
+                if pending is not None:
+                    break
+        wanted = pending if local_batch is None else None
+        if reads is not None and reads.wanted != wanted:
+            reads.select(wanted)
+        if trace is not None:
+            trace.pending_read = pending
+            trace.pending_read_source = source
+            trace.promoted_read = reads.wanted if reads is not None else None
+
     @scheduler_nvtx_method("scheduler.get_next_batch_to_run")
     def get_next_disagg_prefill_batch_to_run(
         self: Scheduler,
@@ -424,6 +466,9 @@ class SchedulerDisaggregationPrefillMixin:
         self.process_prefill_chunk()
 
         batch = self.get_new_batch_prefill()
+        # Also runs on the empty-Waiting early return, while a Bootstrap
+        # request may already be reading from L3 on the IO thread.
+        self._select_pd_read(batch, trace)
         if trace is not None:
             trace.sync_ns = time.perf_counter_ns()
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)

@@ -75,6 +75,106 @@ class PageList(list):
         return self
 
 
+class BootstrapReads(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.queue = cache.PrefetchQueue(self.calls.append)
+        self.ops = {}
+        self.tree = NS(cache_controller=NS(pd_prefetch=self.queue),
+                       ongoing_prefetch=self.ops)
+        self.bootstrap = []
+        self.s = NS(tree_cache=self.tree, waiting_queue=[],
+                    disagg_prefill_bootstrap_queue=NS(queue=self.bootstrap))
+        self.trace = NS()
+        self.choose = partial(method(
+            "disaggregation/prefill.py", "SchedulerDisaggregationPrefillMixin",
+            "_select_pd_read", is_aborted=lambda req: req.aborted,
+        ), self.s)
+
+    def enqueue(self, rid, waiting=False):
+        (self.s.waiting_queue if waiting else self.bootstrap).append(
+            NS(rid=rid, aborted=False))
+        op = NS(request_id=rid, host_indices=object(), is_terminated=lambda:False,
+                completed_tokens=0, storage_hit_length=64256)
+        self.ops[rid] = (None, None, None, op)
+        return op
+
+    def test_empty_waiting_before_idle_sync(self):
+        self.enqueue("B3")
+        synced = []
+        idle = NS(reqs=[])
+        def sync(batch):
+            synced.append((batch, self.queue.wanted))
+            return idle
+        self.s.running_batch = NS()
+        self.s.process_prefill_chunk = lambda: None
+        self.s.get_new_batch_prefill = lambda: None
+        self.s._select_pd_read = self.choose
+        self.s.dp_attn_adapter = NS(maybe_prepare_mlp_sync_batch=sync)
+        schedule = method(
+            "disaggregation/prefill.py", "SchedulerDisaggregationPrefillMixin",
+            "get_next_disagg_prefill_batch_to_run", pd_prefill_trace=NS(current=None),
+            pd_prefix=NS(prepare=lambda *args:None), set_schedule_time_batch=lambda b:None,
+        )
+        self.assertIs(schedule(self.s), idle)
+        self.assertEqual(synced, [(None, "B3")])
+
+    def test_active_read_transition_and_withdrawal(self):
+        op = self.enqueue("boot")
+        with self.queue.serving(op):
+            self.choose(None, self.trace)
+            self.assertEqual(self.trace.pending_read_source, "bootstrap")
+            self.assertEqual(self.trace.promoted_read, "boot")
+            self.s.waiting_queue.append(self.bootstrap.pop())
+            self.choose(None, self.trace)
+            self.assertEqual(self.trace.pending_read_source, "waiting")
+            self.assertEqual(self.calls, [False, True])
+            self.choose(NS(), self.trace)
+            self.assertIsNone(self.trace.promoted_read)
+            self.assertEqual(self.calls[-1], False)
+
+    def test_waiting_first_then_bootstrap_fifo(self):
+        self.enqueue("first")
+        self.enqueue("second")
+        waiting = self.enqueue("ready-to-read", waiting=True)
+        self.choose(None, None)
+        self.assertEqual(self.queue.wanted, "ready-to-read")
+        waiting.completed_tokens = 64256
+        self.choose(None, None)
+        self.assertEqual(self.queue.wanted, "first")
+        self.bootstrap[0].aborted = True
+        self.choose(None, None)
+        self.assertEqual(self.queue.wanted, "second")
+        self.bootstrap.clear()
+        self.choose(None, None)
+        self.assertIsNone(self.queue.wanted)
+
+    def test_skip_invalid_and_wait_for_indexer(self):
+        del_op = self.enqueue("gone")
+        self.ops.pop(del_op.request_id)
+        self.enqueue("empty").host_indices = None
+        self.enqueue("miss").storage_hit_length = 0
+        self.enqueue("cancelled").is_terminated = lambda: True
+        op = self.enqueue("indexer")
+        op.completed_tokens = 64256
+        op.pool_transfers_done = False
+        self.choose(None, self.trace)
+        self.assertEqual(self.queue.wanted, "indexer")
+        op.pool_transfers_done = True
+        self.choose(None, self.trace)
+        self.assertIsNone(self.queue.wanted)
+        self.assertIsNone(self.trace.pending_read_source)
+
+    def test_baseline_traces_without_publication(self):
+        self.tree.cache_controller.pd_prefetch = None
+        self.enqueue("lookup").storage_hit_length = None
+        self.choose(None, self.trace)
+        self.assertEqual(self.trace.pending_read, "lookup")
+        self.assertEqual(self.trace.pending_read_source, "bootstrap")
+        self.assertIsNone(self.trace.promoted_read)
+        self.assertEqual(self.calls, [])
+
+
 class TestPrefix(unittest.TestCase):
     def test_enqueue_is_not_completion(self):
         p = dict(pd_prefix_tokens=64, pd_prefix_ready=1, pd_first_chunk=2,
